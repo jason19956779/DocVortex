@@ -9,7 +9,7 @@ on:
         type: string
         default: ''
       skip_ci:
-        description: 'Skip wheel test suites inside native-wheels.yml'
+        description: 'Skip Rust checks and wheel test suites'
         type: boolean
         default: false
       prerelease:
@@ -19,6 +19,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  PYTHONUTF8: '1'
 
 concurrency:
   group: fork-release-${{ github.ref }}
@@ -79,16 +82,137 @@ jobs:
             echo "commit_sha=$GITHUB_SHA"
           } >> "$GITHUB_OUTPUT"
 
-  distributions:
+  rust-checks:
+    if: github.repository != 'myhloli/DocVortex' && !inputs.skip_ci
+    needs: prepare
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.98.1'
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test -p docvortex-core --locked
+
+  wheels:
     if: github.repository != 'myhloli/DocVortex'
     needs: prepare
-    uses: ./.github/workflows/native-wheels.yml
-    with:
-      skip_ci: ${{ inputs.skip_ci }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: x86_64, name: linux-x86_64, smoke: '3.14', build: 'cp311-*' }
+          - { os: windows-latest, arch: AMD64, name: windows-x86_64, smoke: '3.14', build: 'cp311-*' }
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: '3.14'
+          enable-cache: true
+          cache-suffix: ${{ matrix.name }}
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Linux'
+        with:
+          toolchain: '1.98.1'
+      - uses: ./.github/actions/cargo-cache
+        if: runner.os != 'Linux'
+        with:
+          key: fork-release-abi3-cp311-${{ matrix.name }}-${{ hashFiles('Cargo.toml', 'setup.py', 'pyproject.toml') }}
+          prepare-pyo3-env: 'false'
+          python-command: uv run --no-project --python '3.14' python
+          disabled: ${{ vars.DOCVORTEX_DISABLE_CARGO_CACHE == '1' }}
+      - name: Cache cibuildwheel Python downloads
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ~\AppData\Local\pypa\cibuildwheel\Cache
+          key: cibw-cache-${{ matrix.name }}-cp311-v1
+          restore-keys: cibw-cache-${{ matrix.name }}-
+      - name: Mount manylinux Rust caches outside the checkout
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP"/docvortex-{cargo,rustup,target}
+          echo "CIBW_CONTAINER_ENGINE=docker; create_args: --volume $RUNNER_TEMP/docvortex-cargo:/opt/docvortex-cargo --volume $RUNNER_TEMP/docvortex-rustup:/opt/docvortex-rustup --volume $RUNNER_TEMP/docvortex-target:/opt/docvortex-target" >> "$GITHUB_ENV"
+      - name: Cache manylinux toolchain and Cargo dependencies
+        if: runner.os == 'Linux' && vars.DOCVORTEX_DISABLE_CARGO_CACHE != '1'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/docvortex-cargo
+            ${{ runner.temp }}/docvortex-rustup
+            ${{ runner.temp }}/docvortex-target
+          key: fork-manylinux-rust-1.98.1-${{ matrix.name }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'setup.py', 'pyproject.toml') }}
+          restore-keys: fork-manylinux-rust-1.98.1-${{ matrix.name }}-
+      - name: Build and test ABI3 wheel on the platform's minimum Python
+        env:
+          CIBW_BUILD: ${{ matrix.build }}
+          CIBW_SKIP: '*-musllinux_*'
+          CIBW_ARCHS: ${{ matrix.arch }}
+          CIBW_MANYLINUX_X86_64_IMAGE: manylinux_2_28
+          CIBW_BUILD_FRONTEND: 'build[uv]'
+          CIBW_BEFORE_ALL_LINUX: |
+            export CARGO_HOME=/opt/docvortex-cargo RUSTUP_HOME=/opt/docvortex-rustup
+            if ! "$CARGO_HOME/bin/rustc" --version 2>/dev/null | grep -Fq 'rustc 1.98.1 '; then
+              curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.98.1
+            fi
+          CIBW_ENVIRONMENT_LINUX: >-
+            PATH="/opt/docvortex-cargo/bin:$PATH" CARGO_HOME=/opt/docvortex-cargo
+            RUSTUP_HOME=/opt/docvortex-rustup CARGO_TARGET_DIR=/opt/docvortex-target
+          CIBW_BEFORE_BUILD_LINUX: |
+            set -eu
+            set -- clean --release --locked --manifest-path "{project}/Cargo.toml" -p docvortex-core -p docvortex-pdfium -p docvortex-python
+            if [ -d "$CARGO_TARGET_DIR/release" ]; then cargo "$@"; fi
+            host=$(rustc -vV | sed -n 's/^host: //p')
+            if [ -d "$CARGO_TARGET_DIR/$host/release" ]; then cargo "$@" --target "$host"; fi
+          CIBW_TEST_REQUIRES: pytest~=9.1.0 pytest-xdist~=3.8 psutil pypdfium2==5.13.0
+          CIBW_TEST_SKIP: ${{ inputs.skip_ci && '*' || '' }}
+          CIBW_TEST_COMMAND: python {project}/tools/verify_native_wheel.py {project}/demo/pdfs/demo1.pdf && python -m pytest {project}/tests/test_native_parity.py {project}/tests/test_rule_graphics_acceleration.py {project}/tests/test_rule_text_acceleration.py {project}/tests/test_rule_pixel_form_acceleration.py {project}/tests/test_rule_layout_batch_acceleration.py {project}/tests/test_rule_numeric_graphics_acceleration.py {project}/tests/test_rule_fill_bands_acceleration.py {project}/tests/test_native_statistics.py {project}/tests/test_native_round3.py {project}/tests/test_native_round4.py {project}/tests/test_native_round5.py {project}/tests/test_native_round6.py {project}/tests/test_native_round7.py {project}/tests/test_pdfium_bridge.py {project}/tests/test_pdf_object_bridge.py {project}/tests/test_pdf_classify_page_loading.py {project}/tests/test_pdf_classify_resource_graph.py {project}/tests/test_pdf_drawing_lines_extraction.py {project}/tests/test_pdf_native_graphics_components.py {project}/tests/unittest/test_flash_pdf_auxiliary_text.py {project}/tests/test_pdf_snapshot.py {project}/tests/test_native_inline_styles.py {project}/tests/test_native_bitmap_crops.py {project}/tests/test_pdf_render_session.py {project}/tests/test_native_font_runtime.py {project}/tests/test_native_text_pipeline.py {project}/tests/test_native_text_snapshot.py {project}/tests/test_native_classification.py {project}/tests/test_native_image_text_classification.py {project}/tests/unittest/test_pdf_classify_image_text.py {project}/tests/unittest/test_flash_pdf_char_geometry.py {project}/tests/test_native_table_candidates.py {project}/tests/test_native_candidate_boundaries.py {project}/tests/test_native_annotation_geometry.py {project}/tests/unittest/test_native_pdf_table_demo_manifest.py {project}/tests/test_pdf_analysis_api.py {project}/tests/test_pdf_cpu_evidence.py -q -n auto --dist loadgroup --no-loadscope-reorder && python {project}/tools/verify_native_wheel.py {project}/demo/pdfs/demo2.pdf && python {project}/tools/verify_nonpdf_wheel.py --output {project}/build/nonpdf-cp311 --run-tests
+        run: uvx --from "cibuildwheel[uv]>=3.1,<4" cibuildwheel --output-dir wheelhouse
+      - name: Make container cache readable for the runner
+        if: runner.os == 'Linux' && vars.DOCVORTEX_DISABLE_CARGO_CACHE != '1'
+        shell: bash
+        run: sudo chmod -R a+rX -- "$RUNNER_TEMP"/docvortex-{cargo,rustup,target}
+      - name: Verify binary ABI on Python 3.14 without optional application dependencies
+        if: ${{ !inputs.skip_ci }}
+        run: uv run --no-project --python '3.14' python tools/verify_native_abi.py wheelhouse
+      - name: Install the exact built artifact on the current supported dependency stack
+        if: ${{ !inputs.skip_ci }}
+        run: |
+          uv venv --python "${{ matrix.smoke }}"
+          uv run --no-project --python .venv python -c "import pathlib, subprocess, sys; wheels=list(pathlib.Path('wheelhouse').glob('*.whl')); assert len(wheels)==1, wheels; subprocess.check_call(['uv', 'pip', 'install', '--python', sys.executable, str(wheels[0]), 'pytest<9.2', 'pytest-xdist>=3.8,<4', 'psutil', 'pypdfium2==5.13.0'])"
+      - name: Verify installed wheel and real parsing
+        if: ${{ !inputs.skip_ci }}
+        run: uv run --no-project --python .venv python tools/verify_native_wheel.py demo/pdfs/demo2.pdf
+      - name: Verify non-PDF installed wheel and bounded regressions
+        if: ${{ !inputs.skip_ci }}
+        run: uv run --no-project --python .venv python tools/verify_nonpdf_wheel.py --output build/nonpdf-current --run-tests
+      - name: Verify generated dense table with the installed wheel
+        if: ${{ !inputs.skip_ci }}
+        run: |
+          uv run --no-project --python .venv python tools/generate_dense_pdf.py dense-table.pdf
+          uv run --no-project --python .venv python tools/verify_native_wheel.py dense-table.pdf --expectation dense-table
+          uv run --no-project --python .venv python -m pytest tests/test_native_inline_styles.py tests/test_native_bitmap_crops.py tests/test_pdfium_bridge.py tests/test_pdf_object_bridge.py tests/test_pdf_classify_page_loading.py tests/test_pdf_classify_resource_graph.py tests/test_pdf_drawing_lines_extraction.py tests/test_pdf_native_graphics_components.py tests/unittest/test_flash_pdf_auxiliary_text.py tests/test_pdf_snapshot.py tests/test_pdf_render_session.py tests/test_native_font_runtime.py tests/test_native_text_pipeline.py tests/test_native_text_snapshot.py tests/test_native_classification.py tests/test_native_image_text_classification.py tests/unittest/test_pdf_classify_image_text.py tests/unittest/test_flash_pdf_char_geometry.py tests/test_native_table_candidates.py tests/test_native_candidate_boundaries.py tests/test_native_annotation_geometry.py tests/test_native_round3.py tests/test_native_round4.py tests/test_native_round5.py tests/test_native_round6.py tests/test_native_round7.py -q -n auto --dist loadgroup --no-loadscope-reorder
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.name }}
+          path: wheelhouse/*.whl
+          if-no-files-found: error
 
   release:
-    if: github.repository != 'myhloli/DocVortex'
-    needs: [prepare, distributions]
+    if: ${{ always() && github.repository != 'myhloli/DocVortex' && needs.prepare.result == 'success' && needs.wheels.result == 'success' && (needs.rust-checks.result == 'success' || needs.rust-checks.result == 'skipped') }}
+    needs: [prepare, rust-checks, wheels]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -106,13 +230,47 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist/
-      - name: Verify complete native-only release artifact set
+      - name: Verify x86_64 Windows and Linux wheel artifacts
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         run: |
-          python tools/verify_release_artifacts.py dist "$RELEASE_TAG"
+          python - <<'PY'
+          import os
+          import zipfile
+          from email.parser import BytesParser
+          from pathlib import Path
+
+          expected_platforms = {"manylinux_2_28_x86_64", "win_amd64"}
+          expected_version = os.environ["RELEASE_TAG"].removeprefix("v")
+          artifacts = sorted(Path("dist").iterdir())
+          assert len(artifacts) == len(expected_platforms), artifacts
+          observed = set()
+          for wheel in artifacts:
+              assert wheel.is_file() and wheel.suffix == ".whl", wheel
+              parts = wheel.name.removesuffix(".whl").split("-")
+              assert len(parts) == 5, wheel.name
+              name, version, interpreter, abi, platform_tag = parts
+              assert name == "docvortex" and version == expected_version, (wheel.name, expected_version)
+              assert (interpreter, abi) == ("cp311", "abi3"), wheel.name
+              assert platform_tag in expected_platforms and platform_tag not in observed, wheel.name
+              observed.add(platform_tag)
+              with zipfile.ZipFile(wheel) as archive:
+                  members = archive.namelist()
+                  assert len(members) == len(set(members)), wheel.name
+                  expected_info = f"docvortex-{expected_version}.dist-info/"
+                  metadata = BytesParser().parsebytes(archive.read(expected_info + "METADATA"))
+                  wheel_meta = BytesParser().parsebytes(archive.read(expected_info + "WHEEL"))
+                  assert metadata["Name"] == "docvortex" and metadata["Version"] == expected_version, wheel.name
+                  assert wheel_meta["Root-Is-Purelib"] == "false", wheel.name
+                  assert wheel_meta.get_all("Tag") == [f"cp311-abi3-{platform_tag}"], wheel.name
+                  binaries = [n for n in members if n.startswith("docvortex/_native.") and n.endswith((".so", ".pyd"))]
+                  assert len(binaries) == 1 and archive.getinfo(binaries[0]).file_size > 0, (wheel.name, binaries)
+                  assert binaries[0].endswith(".pyd" if platform_tag == "win_amd64" else ".so"), binaries
+          assert observed == expected_platforms, observed
+          print("Verified x86_64 Windows + Linux wheel artifacts:", sorted(w.name for w in artifacts))
+          PY
           uvx twine check dist/*.whl
-      - name: Generate SHA256SUMS.txt, release metadata, and release notes
+      - name: Generate SHA256SUMS.txt and release metadata
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
@@ -134,12 +292,9 @@ jobs:
           repo = os.environ["GITHUB_REPOSITORY"]
           dist_dir = Path("dist")
 
-          wheels = sorted(dist_dir.glob("*.whl"))
           sums_lines = []
           wheel_records = []
-          table_rows = []
-
-          for whl in wheels:
+          for whl in sorted(dist_dir.glob("*.whl")):
               sha = hashlib.sha256(whl.read_bytes()).hexdigest()
               sums_lines.append(f"{sha}  {whl.name}")
               with ZipFile(whl) as zf:
@@ -147,18 +302,13 @@ jobs:
                   wheel_meta = BytesParser().parsebytes(zf.read(wheel_meta_name))
               tags = wheel_meta.get_all("Tag") or []
               platform_tag = tags[0].split("-")[-1] if tags else ""
-              # GitHub Releases replaces '+' with '.' in uploaded asset URLs.
-              asset_name = whl.name.replace("+", ".")
-              asset_url = f"https://github.com/{repo}/releases/download/{release_tag}/{asset_name}"
               wheel_records.append(
                   {
                       "filename": whl.name,
-                      "github_asset_url": asset_url,
                       "platform_tag": platform_tag,
                       "sha256": sha,
                   }
               )
-              table_rows.append(f"| `{whl.name}` | `{platform_tag}` | `{sha}` |")
 
           (dist_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8", newline="\n")
           metadata = {
@@ -174,12 +324,51 @@ jobs:
           (dist_dir / "release-metadata.json").write_text(
               json.dumps(metadata, indent=2) + "\n", encoding="utf-8", newline="\n"
           )
+          PY
+      - name: Create GitHub Release and populate notes with actual asset URLs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release '$RELEASE_TAG' already exists; refusing to overwrite."
+            exit 1
+          fi
+          flags=(--target "$COMMIT_SHA" --title "$RELEASE_TAG" --notes "Release $RELEASE_TAG from commit $COMMIT_SHA")
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" dist/*.whl dist/SHA256SUMS.txt dist/release-metadata.json "${flags[@]}"
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json assets > build/assets.json
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
 
-          win_url = next((w["github_asset_url"] for w in wheel_records if w["platform_tag"] == "win_amd64"), "<win-url>")
-          linux_url = next(
-              (w["github_asset_url"] for w in wheel_records if w["platform_tag"] == "manylinux_2_28_x86_64"),
-              "<linux-url>",
-          )
+          version = os.environ["VERSION"]
+          release_tag = os.environ["RELEASE_TAG"]
+          commit_sha = os.environ["COMMIT_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          metadata = json.loads(Path("dist/release-metadata.json").read_text(encoding="utf-8"))
+          assets = json.loads(Path("build/assets.json").read_text(encoding="utf-8")).get("assets", [])
+
+          def find_url(platform_tag: str) -> str:
+              for a in assets:
+                  if platform_tag in a.get("name", "") and a.get("name", "").endswith(".whl"):
+                      return a["url"]
+              return f"https://github.com/{repo}/releases/download/{release_tag}/docvortex-{version}-cp311-abi3-{platform_tag}.whl"
+
+          win_url = find_url("win_amd64")
+          linux_url = find_url("manylinux_2_28_x86_64")
+          rows = []
+          for w in metadata["wheels"]:
+              url = win_url if w["platform_tag"] == "win_amd64" else linux_url
+              rows.append(f"| `{w['filename']}` | `{w['platform_tag']}` | `{w['sha256']}` | [download]({url}) |")
+
           notes = [
               f"## DocVortex `{version}` (`{release_tag}`)",
               "",
@@ -188,9 +377,9 @@ jobs:
               "",
               "### Wheels",
               "",
-              "| Filename | Platform Tag | SHA-256 |",
-              "| --- | --- | --- |",
-              *table_rows,
+              "| Filename | Platform Tag | SHA-256 | Asset |",
+              "| --- | --- | --- | --- |",
+              *rows,
               "",
               "### Pin in MinerU",
               "",
@@ -206,20 +395,4 @@ jobs:
           ]
           Path("build/release-notes.md").write_text("\n".join(notes) + "\n", encoding="utf-8", newline="\n")
           PY
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
-          PRERELEASE: ${{ inputs.prerelease }}
-        run: |
-          set -euo pipefail
-          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::Release '$RELEASE_TAG' already exists; refusing to overwrite."
-            exit 1
-          fi
-          flags=(--target "$COMMIT_SHA" --title "$RELEASE_TAG" --notes-file build/release-notes.md)
-          if [ "$PRERELEASE" = "true" ]; then
-            flags+=(--prerelease)
-          fi
-          gh release create "$RELEASE_TAG" dist/*.whl dist/SHA256SUMS.txt dist/release-metadata.json "${flags[@]}"
+          gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --notes-file build/release-notes.md
