@@ -81,6 +81,21 @@ strict. Successfully converted batches can be cached and compacted when their
 metadata/extensions/full-document flags agree; ordinary reads never rewrite files.
 Unknown or damaged formats still require source reparse.
 
+## Linked text fragments
+
+Middle JSON allows an optional `continues_from` on a standalone text fragment,
+page footnote, or visual caption or footnote. The reference includes the
+preceding fragment's `page_idx` and top-level `block_index`. For a visual
+annotation, `child_index` gives its zero-based position in that block's
+`content` array. Both fragments keep their original content and bounding boxes.
+Links for page footnotes cross to the next physical page. The other fragment
+links resolve within a page, including across visual parents. Each predecessor
+can have one successor.
+
+Reading formats reflow linked text as a single paragraph. HTML source tracing
+lists each physical box. Structured Content exposes the link and the indices
+needed to resolve it. Full mode keeps cross-page notes on their source pages.
+
 ## Table continuation relationships
 
 For a top-level table, `continues_prev=True` refers to the nearest preceding

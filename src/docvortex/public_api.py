@@ -375,6 +375,7 @@ PUBLIC_API: dict[str, tuple[str, ...]] = {
         "CodeChildBlock",
         "CodeInlineSpan",
         "ContinuableTextBlockBase",
+        "ContinuationTarget",
         "DocTitleBlock",
         "DocumentMetadata",
         "DocumentModel",

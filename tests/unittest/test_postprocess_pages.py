@@ -6,13 +6,14 @@ from _span_test_utils import inline as _inline
 
 from docvortex.postprocess import pages as pages_module
 from docvortex.postprocess.lists import fix_office_list_blocks
-from docvortex.postprocess.pages import model_json_to_pages
+from docvortex.postprocess.pages import _sanitize_fragment_links, model_json_to_pages
 from docvortex.schema import (
     ChartBlock,
     DocTitleBlock,
     EquationBlock,
     ImageBlock,
     ListBlock,
+    MiddleJson,
     ModelJson,
     PageInfo,
     ParagraphTitleBlock,
@@ -77,6 +78,16 @@ def test_model_json_to_pages_replaces_raw_model_list_entrypoint() -> None:
     """验证严格 ModelJson 是唯一文档级 PageInfo 转换入口。"""
     assert callable(pages_module.model_json_to_pages)
     assert not hasattr(pages_module, "model_list_to_pages")
+
+
+def test_alternating_header_repair_is_pdf_only_and_preserves_input() -> None:
+    header = {"type": "header", "content": "Article", "bbox": [0.06, 0.03, 0.15, 0.05]}
+    title = dict(header, type="paragraph_title", anchor=None, level=2)
+    model = _model_json([[header], [], [header], [], [title]])
+    assert model_json_to_pages(model)[4].blocks[0].type == "header"
+    assert model.pages[4][0]["type"] == "paragraph_title"
+    model.metadata.file_suffix = "ofd"
+    assert model_json_to_pages(model)[4].blocks[0].type == "paragraph_title"
 
 
 def test_model_json_to_pages_keeps_equation_type_without_mutating_input() -> None:
@@ -557,3 +568,48 @@ def test_cross_page_table_continuation_remains_raw_postprocess() -> None:
     assert isinstance(pages[0].blocks[0], TableBlock)
     assert pages[0].blocks[0].continues_prev is None
     assert pages[1].blocks[0].continues_prev is True
+
+
+def test_every_page_running_head_repair_converts_consistent_titles() -> None:
+    """期刊每页同款页眉出现至少连续三页且有独立页眉锚点时应全部恢复为 header。"""
+    header = {"type": "header", "content": "Journal of Things", "bbox": [0.06, 0.03, 0.30, 0.05]}
+    title = dict(header, type="paragraph_title", anchor=None, level=2)
+    pages = model_json_to_pages(_model_json([[header], [header], [title], [header], [title]]))
+    assert [page.blocks[0].type for page in pages] == ["header"] * 5
+
+
+def test_sanitize_fragment_links_drops_invalid_links_without_weakening_middle_json() -> None:
+    """内部转换遇到悬空或冲突 continues_from 时安全剥离，而严格 MiddleJson 校验仍报错。"""
+    import pytest
+
+    raw_pages = [
+        {
+            "page_idx": 0,
+            "blocks": [
+                {
+                    "type": "text",
+                    "index": 0,
+                    "bbox": [0.1, 0.1, 0.9, 0.2],
+                    "content": _inline("Lead"),
+                    "continues_from": {"page_idx": 0, "block_index": 99},
+                }
+            ],
+        }
+    ]
+    _sanitize_fragment_links(raw_pages)
+    assert "continues_from" not in raw_pages[0]["blocks"][0]
+    validated = MiddleJson(
+        pages=[PageInfo.model_validate(raw_pages[0])],
+        is_full_document=True,
+        metadata={"file_suffix": "pdf", "producer": Producer(name="docvortex", version="test")},
+    )
+    assert len(validated.pages) == 1
+
+    bad = deepcopy(raw_pages)
+    bad[0]["blocks"][0]["continues_from"] = {"page_idx": 0, "block_index": 99}
+    with pytest.raises(ValueError, match="continues_from"):
+        MiddleJson(
+            pages=[PageInfo.model_validate(bad[0])],
+            is_full_document=True,
+            metadata={"file_suffix": "pdf", "producer": Producer(name="docvortex", version="test")},
+        )

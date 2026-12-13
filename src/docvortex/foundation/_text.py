@@ -54,6 +54,16 @@ def is_hyphen_at_line_end(line: str) -> bool:
     return bool(LINE_END_HYPHEN_RE.search(line))
 
 
+def has_repeated_split_word(previous_content: str, next_content: str) -> bool:
+    """Use an intact spelling in either fragment to confirm a split proper name."""
+    left = LINE_END_HYPHEN_RE.search(previous_content)
+    right = re.match(r"[A-Z][A-Za-z]+", next_content)
+    if left is None or right is None:
+        return False
+    word = left[0].rstrip()[:-1] + right[0]
+    return bool(re.search(rf"\b{re.escape(word)}\b", previous_content[: left.start()] + " " + next_content[right.end() :]))
+
+
 def _url_spans_line_boundary(previous_content: str, next_content: str) -> bool:
     """判断无空格候选中是否存在严格横跨当前物理行边界的 URL。"""
     stripped_previous = previous_content.rstrip()
@@ -102,7 +112,9 @@ def resolve_text_line_boundary(
                 )
             )
         )
-        if stripped_next[0].islower() and not acronym and not hard_compound:
+        if has_repeated_split_word(processed_content, stripped_next) or (
+            stripped_next[0].islower() and not acronym and not hard_compound
+        ):
             return processed_content[:-1], ""
         return processed_content, ""
     if re.search(r"\d[-–]$", processed_content) and stripped_next[0].isdigit():

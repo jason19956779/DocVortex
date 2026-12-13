@@ -72,6 +72,14 @@ def render_structured_content(
         exclude={"pages", "schema_id", "schema_version"},
         exclude_defaults=True,
     )
+    linked_roots = set()
+    for page in middle_json.pages:
+        for block in page.blocks:
+            fragments = block.content if isinstance(block, (ImageBlock, TableBlock, ChartBlock, CodeBlock)) else [block]
+            for fragment in fragments:
+                target = getattr(fragment, "continues_from", None)
+                if target is not None:
+                    linked_roots.update(((page.page_idx, block.index), (target.page_idx, target.block_index)))
     pages = [
         {
             "page_idx": page.page_idx,
@@ -80,6 +88,7 @@ def render_structured_content(
                     block,
                     delimiters=delimiters,
                     asset_base_url=asset_base_url,
+                    include_index=(page.page_idx, block.index) in linked_roots,
                 )
                 for block in page.blocks
             ],
@@ -94,6 +103,7 @@ def _render_content_block(
     *,
     delimiters: LatexDelimitersConfig,
     asset_base_url: str,
+    include_index: bool,
 ) -> dict[str, Any]:
     """保留父块元数据，并把 block 内容收敛为 Markdown 字符串。"""
     payload = block.model_dump(
@@ -101,6 +111,8 @@ def _render_content_block(
         exclude=_REMOVED_BLOCK_FIELDS,
         exclude_defaults=True,
     )
+    if include_index:
+        payload["index"] = block.index
     if isinstance(block, (DocTitleBlock, ParagraphTitleBlock)):
         content = render_title_inline_content(block, delimiters)
         payload["content"] = escape_standalone_marker_rule(escape_text_block_markdown_prefix(content))
@@ -132,8 +144,8 @@ def _render_content_block(
         delimiters=delimiters,
         asset_base_url=asset_base_url,
     )
-    payload["captions"] = _render_annotation_group(block, _CAPTION_TYPES, delimiters)
-    payload["footnotes"] = _render_annotation_group(block, _FOOTNOTE_TYPES, delimiters)
+    payload["captions"] = _render_annotation_group(block, _CAPTION_TYPES, delimiters, include_index=include_index)
+    payload["footnotes"] = _render_annotation_group(block, _FOOTNOTE_TYPES, delimiters, include_index=include_index)
     image_source = _resolve_visual_image_source(block, asset_base_url)
     if image_source is not None:
         payload["image_source"] = image_source
@@ -144,6 +156,8 @@ def _render_annotation_group(
     block: VisualBlock,
     accepted_types: set[str],
     delimiters: LatexDelimitersConfig,
+    *,
+    include_index: bool,
 ) -> list[dict[str, Any]]:
     """按源 index 稳定排序视觉说明，并保留可用 bbox 与 Markdown 内容。"""
     annotations: list[tuple[int, VisualAnnotationBlock]] = []
@@ -156,10 +170,15 @@ def _render_annotation_group(
             and child.type in accepted_types
         ):
             annotations.append((position, child))
-    annotations.sort(key=_annotation_sort_key)
+    if not include_index:
+        annotations.sort(key=_annotation_sort_key)
     rendered_annotations: list[dict[str, Any]] = []
-    for _, child in annotations:
+    for position, child in annotations:
         annotation_payload: dict[str, Any] = {}
+        if include_index:
+            annotation_payload["child_index"] = position
+        if child.continues_from is not None:
+            annotation_payload["continues_from"] = child.continues_from.model_dump(exclude_defaults=True)
         if child.bbox is not None:
             annotation_payload["bbox"] = list(child.bbox)
         if child.anchor is not None:

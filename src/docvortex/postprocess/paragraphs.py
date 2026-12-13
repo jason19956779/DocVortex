@@ -6,6 +6,7 @@ from statistics import median
 from typing import Any, TypeAlias
 
 from ..content.spans import inline_span_plain_text
+from ..foundation._text import has_repeated_split_word
 from ..schema import MERGE_TRANSPARENT_BLOCK_TYPES, BlockType
 
 # 可信缩进与续排几何只放宽普通句末符，括号、引号、冒号和分号继续作为边界。
@@ -34,14 +35,38 @@ VERTICAL_LINE_IN_BLOCK_THRESHOLD = 0.8
 SINGLE_LINE_LOOKAHEAD_LIMIT = 5
 SINGLE_LINE_MIN_ALIGNED_LOOKAHEAD = 3
 SINGLE_LINE_THICKNESS_RATIO_MAX = 1.5
+_VERSIONED_IDENTIFIER = r"(?=[A-Za-z0-9.-]*[0-9])[A-Z][A-Za-z0-9]*(?:[.-][A-Za-z0-9]+)*"
+_UNFINISHED_IDENTIFIER_LIST = re.compile(rf"\b{_VERSIONED_IDENTIFIER},\s+{_VERSIONED_IDENTIFIER},\s+(?:and|or)$")
+_LEADING_VERSIONED_IDENTIFIER = re.compile(rf"{_VERSIONED_IDENTIFIER}(?=\s|,)")
 BlockDict: TypeAlias = dict[str, Any]
 CalculationBBox: TypeAlias = tuple[int, int, int, int]
 OrderedBlock: TypeAlias = tuple[int, int, BlockDict]
 
 
-def merge_para_text_blocks(pages: list[dict[str, Any]]) -> None:
+def _confirmed_wrap(previous: BlockDict, current: BlockDict, page: list[BlockDict]) -> bool:
+    """Require textual evidence for an exceptional PDF column or page boundary."""
+    left, right = _normalized_text_content(previous), _normalized_text_content(current)
+    if left.endswith(";"):
+        return bool(
+            re.search(r"\([^()]*\b(?:19|20)\d{2}[a-z]?;$", left)
+            and re.match(r"[A-Z][^()]{0,80}\b(?:19|20)\d{2}[a-z]?\b[^()]*\)", right)
+        )
+    if has_repeated_split_word(left, right):
+        return True
+    if _UNFINISHED_IDENTIFIER_LIST.search(left) and _LEADING_VERSIONED_IDENTIFIER.match(right):
+        return True
+    pair = re.search(r"\b[A-Z][a-z]+ [A-Z][a-z]+$", left)
+    name = re.match(r"[A-Z][a-z]+\b", right)
+    if not pair or not name:
+        return False
+    phrase = re.compile(r"\b" + re.escape(pair[0] + " " + name[0]) + r"\b")
+    return any(b.get("type") == BlockType.TEXT and phrase.search(_normalized_text_content(b)) for b in page)
+
+
+def merge_para_text_blocks(pages: list[dict[str, Any]], *, figure_pages: set[int] | None = None) -> None:
     """按页面阅读顺序给可延续的文本或参考文献列表写入 continues_prev 标记。"""
     ordered_blocks: list[OrderedBlock] = []
+    page_blocks: dict[int, list[BlockDict]] = {}
     page_has_indented_body_paragraph: dict[int, bool] = {}
     for page_info in pages:
         blocks = page_info.get("blocks")
@@ -58,6 +83,7 @@ def merge_para_text_blocks(pages: list[dict[str, Any]]) -> None:
         if not isinstance(page_idx, int):
             continue
         # 在倒序合并和清理行框之前固定整页证据，不依赖邻页或当前阅读游标。
+        page_blocks[page_idx] = [b for b in blocks if isinstance(b, dict)]
         page_has_indented_body_paragraph[page_idx] = any(
             _is_indented_body_paragraph(block) for block in blocks if isinstance(block, dict)
         )
@@ -74,7 +100,11 @@ def merge_para_text_blocks(pages: list[dict[str, Any]]) -> None:
             if "lines" not in current_block:
                 continue
             current_block.pop("continues_prev", None)
-            if current_block.get("_reference_start") is True or current_block.get("_paragraph_boundary") is True:
+            if (
+                current_block.get("_reference_start") is True
+                or current_block.get("_paragraph_boundary") is True
+                or current_block.get("continues_from") is not None
+            ):
                 continue
             is_ref_text = current_type == BlockType.REF_TEXT
             previous_block = (
@@ -88,6 +118,17 @@ def merge_para_text_blocks(pages: list[dict[str, Any]]) -> None:
             if "_pdf_structure" in previous_text_block:
                 continue
             if not _is_same_or_consecutive_page(current_page_idx, previous_page_idx):
+                gap = range(previous_page_idx + 1, current_page_idx)
+                if (
+                    current_type == BlockType.TEXT
+                    and figure_pages
+                    and gap
+                    and all(idx in figure_pages for idx in gap)
+                    and previous_text_block.get("type") == BlockType.TEXT
+                    and roots[(previous_page_idx, previous_order_idx)] is previous_text_block
+                    and can_auto_merge_text_blocks(current_block, previous_text_block)
+                ):
+                    current_block["continues_prev"] = True
                 continue
             # 列表末项必须经过完整正文判据，不能由参考条目侧车绕过句末或几何屏障。
             previous_is_list_tail = roots[(previous_page_idx, previous_order_idx)].get("type") == BlockType.LIST
@@ -98,17 +139,24 @@ def merge_para_text_blocks(pages: list[dict[str, Any]]) -> None:
             ):
                 current_block["continues_prev"] = True
                 continue
-            allow_layout_continuation = (
+            layout_wrap = (
                 not is_ref_text
                 and not previous_is_list_tail
                 and current_block.get("_reference_start") is None
                 and previous_text_block.get("_reference_start") is None
-                and page_has_indented_body_paragraph[current_page_idx]
                 and (current_page_idx != previous_page_idx or _is_forward_column_wrap(current_block, previous_text_block))
+            )
+            allow_layout_continuation = layout_wrap and page_has_indented_body_paragraph[current_page_idx]
+            confirmed_wrap = (
+                layout_wrap
+                and figure_pages is not None
+                and not current_block.get("anchor")
+                and _confirmed_wrap(previous_text_block, current_block, page_blocks[current_page_idx])
             )
             can_merge = _can_auto_merge_continuable_text_blocks(
                 current_block,
                 previous_text_block,
+                confirmed_wrap=confirmed_wrap,
                 require_current_leading_edge=not is_ref_text,
                 reject_digit_start=not is_ref_text,
                 reject_uppercase_start=not is_ref_text,
@@ -178,6 +226,7 @@ def _can_auto_merge_continuable_text_blocks(
     reject_digit_start: bool,
     reject_uppercase_start: bool,
     allow_layout_continuation: bool = False,
+    confirmed_wrap: bool = False,
 ) -> bool:
     """复用正文与参考文献的公共文本边界、方向及几何续接规则。"""
     current_metric_lines = _metric_line_bboxes(current_block)
@@ -201,7 +250,7 @@ def _can_auto_merge_continuable_text_blocks(
         return False
     # 多行正文由自身行框确认首行贴左；单行的大写与句末放宽均交给后续行参照分支。
     relax_text_boundary = allow_layout_continuation and not current_is_vertical and len(current_metric_lines) > 1
-    if not _has_mergeable_text_boundary(
+    if not (confirmed_wrap and not current_is_vertical and len(current_metric_lines) > 1) and not _has_mergeable_text_boundary(
         current_content,
         previous_content,
         reject_digit_start=reject_digit_start,
@@ -237,6 +286,8 @@ def _find_previous_text_block(
     """向前查找 text，视觉根块和合并透明块可跨过，其他语义块会阻断查找。"""
     for previous_index in range(current_index - 1, -1, -1):
         previous_block = ordered_blocks[previous_index][2]
+        if previous_block.get("_caption_fragment"):
+            return None
         previous_type = previous_block.get("type")
         if previous_type == BlockType.LIST:
             tail = _direct_text_list_tail(previous_block)

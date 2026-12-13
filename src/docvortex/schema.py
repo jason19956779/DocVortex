@@ -511,9 +511,18 @@ class ContinuableTextBlockBase(InlineContentBlock):
     continues_prev: bool | None = None
 
 
+class ContinuationTarget(_StrictMiddleModel):
+    """Address of the preceding fragment in the physical page tree."""
+
+    page_idx: int = Field(ge=0)
+    block_index: int = Field(ge=0)
+    child_index: int | None = Field(default=None, ge=0)
+
+
 class TextBlock(ContinuableTextBlockBase):
     type: Literal[BlockType.TEXT]  # type: ignore[reportIncompatibleVariableOverride]
     anchor: str | None = None
+    continues_from: ContinuationTarget | None = None
 
 
 class RefTextBlock(ContinuableTextBlockBase):
@@ -553,6 +562,7 @@ class PageFootnoteBlock(InlineContentBlock):
 
     type: Literal[BlockType.PAGE_FOOTNOTE]  # type: ignore[reportIncompatibleVariableOverride]
     anchor: str | None = None
+    continues_from: ContinuationTarget | None = None
 
 
 class ImagePayloadBlock(BlockBase):
@@ -620,6 +630,7 @@ class ImageAnnotationBlock(InlineContentBlock):
 
     type: Literal[BlockType.IMAGE_CAPTION, BlockType.IMAGE_FOOTNOTE]  # type: ignore[reportIncompatibleVariableOverride]
     anchor: str | None = None
+    continues_from: ContinuationTarget | None = None
 
 
 class TableAnnotationBlock(InlineContentBlock):
@@ -627,6 +638,7 @@ class TableAnnotationBlock(InlineContentBlock):
 
     type: Literal[BlockType.TABLE_CAPTION, BlockType.TABLE_FOOTNOTE]  # type: ignore[reportIncompatibleVariableOverride]
     anchor: str | None = None
+    continues_from: ContinuationTarget | None = None
 
 
 class ChartAnnotationBlock(InlineContentBlock):
@@ -634,6 +646,7 @@ class ChartAnnotationBlock(InlineContentBlock):
 
     type: Literal[BlockType.CHART_CAPTION, BlockType.CHART_FOOTNOTE]  # type: ignore[reportIncompatibleVariableOverride]
     anchor: str | None = None
+    continues_from: ContinuationTarget | None = None
 
 
 class CodeAnnotationBlock(InlineContentBlock):
@@ -641,6 +654,7 @@ class CodeAnnotationBlock(InlineContentBlock):
 
     type: Literal[BlockType.CODE_CAPTION, BlockType.CODE_FOOTNOTE]  # type: ignore[reportIncompatibleVariableOverride]
     anchor: str | None = None
+    continues_from: ContinuationTarget | None = None
 
 
 ListChildBlock: TypeAlias = Annotated[
@@ -1069,6 +1083,8 @@ class PageInfo(_StrictMiddleModel):
             child = pending.pop()
             if "continues_prev" in child.model_fields_set:
                 raise ValueError("nested blocks must not contain continues_prev")
+            if isinstance(child, TextBlock) and child.continues_from is not None:
+                raise ValueError("nested text blocks must not contain continues_from")
             pending.extend(_iter_child_blocks(child))
         return self
 
@@ -1096,7 +1112,32 @@ class MiddleJson(DocumentModel):
                             f"Fixed-layout top-level block requires bbox: "
                             f"file_suffix={self.metadata.file_suffix}, page_idx={page.page_idx}, index={block.index}"
                         )
+        _validate_fragment_links(self.pages)
         return self
+
+
+def _validate_fragment_links(pages: list[PageInfo]) -> None:
+    available: dict[tuple[int, int, int | None], BlockType] = {}
+    claimed: set[tuple[int, int, int | None]] = set()
+    figure_captions = {BlockType.IMAGE_CAPTION, BlockType.CHART_CAPTION}
+    for page in pages:
+        for block in page.blocks:
+            for child_index, fragment in [(None, block), *enumerate(_iter_child_blocks(block))]:
+                target = getattr(fragment, "continues_from", None)
+                if target is not None:
+                    key = (target.page_idx, target.block_index, target.child_index)
+                    source_type = available.get(key)
+                    same_role = source_type == fragment.type or {source_type, fragment.type} <= figure_captions
+                    page_gap = page.page_idx - target.page_idx
+                    allowed_gap = page_gap == 1 if fragment.type == BlockType.PAGE_FOOTNOTE else page_gap == 0
+                    if (
+                        not same_role or not allowed_gap or key in claimed
+                        or (child_index is None) != (target.child_index is None)
+                        or getattr(fragment, "anchor", None) or getattr(fragment, "continues_prev", None)
+                    ):
+                        raise ValueError("continues_from must reference an earlier compatible fragment with a single successor")
+                    claimed.add(key)
+                available[(page.page_idx, block.index, child_index)] = fragment.type
 
 
 __all__ = [
@@ -1139,6 +1180,7 @@ __all__ = [
     "StringContentBlock",
     "InlineContentBlock",
     "ContinuableTextBlockBase",
+    "ContinuationTarget",
     "TextBlock",
     "RefTextBlock",
     "TitleBlockBase",

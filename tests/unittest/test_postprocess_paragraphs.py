@@ -7,7 +7,8 @@ from _span_test_utils import inline as _inline
 from _span_test_utils import inline_text
 
 from docvortex.postprocess.paragraphs import can_auto_merge_ref_text_blocks, can_auto_merge_text_blocks, merge_para_text_blocks
-from docvortex.schema import BlockType
+from docvortex.postprocess.pdf_figures import repair_pdf_layout
+from docvortex.schema import BlockType, PageInfo
 
 
 def _text_block(
@@ -1383,3 +1384,279 @@ def test_page_indentation_does_not_join_unrelated_layout_regions(layout: str, pr
         current["content"] = _inline(inline_text(current["content"]).lower())
     merge_para_text_blocks([{"page_idx": 0, "blocks": [previous, current, witness]}])
     assert not current.get("continues_prev", False)
+
+
+def test_figure_page_allows_only_supported_body_continuation() -> None:
+    previous, current = _horizontal_pair()
+    image = {
+        "index": 0,
+        "type": "image",
+        "bbox": [0.1, 0.1, 0.9, 0.8],
+        "content": [
+            {"type": "image_body", "index": 0, "content": ""},
+            {"type": "image_caption", "index": 1, "content": _inline("Fig. 1. Results")},
+        ],
+    }
+    for page_id, ending, expected in [(1, "continues", True), (1, "finished.", False), (3, "continues", False)]:
+        pages = [
+            {"page_idx": 0, "blocks": [deepcopy(previous)]},
+            {"page_idx": page_id, "blocks": [deepcopy(image)]},
+            {"page_idx": page_id + 1, "blocks": [deepcopy(current)]},
+        ]
+        pages[0]["blocks"][0]["content"] = _inline(ending)
+        merge_para_text_blocks(pages, figure_pages=repair_pdf_layout(pages))
+        assert bool(pages[-1]["blocks"][0].get("continues_prev")) is expected
+
+
+def test_running_head_requires_repeated_margin_evidence() -> None:
+    def head(kind: str, y: float) -> dict:
+        return {"type": kind, "index": 0, "bbox": [0.06, y, 0.15, y + 0.02], "content": _inline("Article")}
+
+    pages = [
+        {"page_idx": i, "blocks": [head(kind, y)]}
+        for i, kind, y in [
+            (0, "header", 0.03),
+            (2, "header", 0.031),
+            (4, "paragraph_title", 0.032),
+            (6, "paragraph_title", 0.2),
+        ]
+    ]
+    repair_pdf_layout([*pages, {"page_idx": 1, "blocks": []}])
+    assert [p["blocks"][0]["type"] for p in pages] == ["header", "header", "header", "paragraph_title"]
+
+
+def test_chart_crop_deduplication_requires_materialized_covering_chart() -> None:
+    from docvortex.postprocess.pdf_figures import remove_duplicate_crops
+
+    image = {
+        "type": "image",
+        "bbox": [0.1, 0.1, 0.9, 0.3],
+        "content": [{"type": "image_body", "content": "", "image_path": "upper.jpg"}],
+    }
+    chart = {"type": "chart", "bbox": [0.1, 0.1, 0.9, 0.6], "content": [{"type": "chart_body", "content": ""}]}
+    blocks = [image, chart]
+    remove_duplicate_crops(blocks)
+    assert blocks == [image, chart]
+    chart["content"].append({"type": "chart_caption", "content": _inline("Fig. 1 | Chart")})
+    chart["content"][0]["image_path"] = "whole.jpg"
+    remove_duplicate_crops(blocks)
+    assert blocks == [chart]
+
+
+def test_caption_continuation_moves_after_its_lead_with_styles() -> None:
+    note = {"type": "image_footnote", "bbox": [0.51, 0.7, 0.94, 0.75], "content": _inline("continues here.")}
+    figure = {
+        "index": 0,
+        "type": "image",
+        "bbox": [0.06, 0.1, 0.94, 0.69],
+        "content": [{"type": "image_body", "content": ""}, note],
+    }
+    lead = {"index": 2, "type": "text", "bbox": [0.06, 0.7, 0.49, 0.76], "content": _inline("Fig. 1 | Evidence")}
+    blocks = [figure, lead]
+    assert repair_pdf_layout([{"page_idx": 0, "blocks": blocks}]) == {0}
+    assert blocks == [figure]
+    left, right = figure["content"][-2:]
+    assert left["bbox"] == lead["bbox"]
+    assert right["bbox"] == [0.51, 0.7, 0.94, 0.75]
+    assert left["type"] == right["type"] == "image_caption"
+    assert right["continues_from"] == {"page_idx": 0, "block_index": 0, "child_index": 1}
+
+
+@pytest.mark.parametrize("anchor", [None, "", "section"])
+def test_header_conversion_respects_anchors_and_page_schema(anchor: str | None) -> None:
+    def heading(kind: str) -> dict:
+        return {"type": kind, "index": 0, "bbox": [0.06, 0.03, 0.15, 0.05], "content": _inline("Article")}
+
+    title = dict(heading("paragraph_title"), level=2, anchor=anchor)
+    pages = [{"page_idx": i, "blocks": [heading("header")] if i % 2 == 0 else []} for i in range(4)]
+    pages.append({"page_idx": 4, "blocks": [title]})
+    repair_pdf_layout(pages)
+    assert title["type"] == ("paragraph_title" if anchor else "header")
+    PageInfo.model_validate(pages[-1])
+
+
+def test_repeated_form_title_on_every_page_is_preserved() -> None:
+    pages = [
+        {"page_idx": i, "blocks": [{"type": role, "bbox": [0.06, 0.03, 0.15, 0.05], "content": "Invoice"}]}
+        for i, role in enumerate(["header", "header", "paragraph_title", "text"])
+    ]
+    original = deepcopy(pages)
+    repair_pdf_layout(pages)
+    assert pages == original
+
+
+@pytest.mark.parametrize("case", ["prose", "barrier", "narrow", "terminal", "empty", "missing_index", "ambiguous", "anchored"])
+def test_ambiguous_figure_caption_keeps_original_blocks(case: str) -> None:
+    note = {"type": "image_footnote", "bbox": [0.51, 0.7, 0.94, 0.75], "content": "continues here."}
+    figure = {"type": "image", "bbox": [0.06, 0.1, 0.94, 0.69], "content": [{"type": "image_body", "content": ""}, note]}
+    lead = {"index": 2, "type": "text", "bbox": [0.06, 0.7, 0.49, 0.76], "content": "Fig. 1 | Evidence"}
+    blocks = [figure, lead]
+    if case in ("prose", "ambiguous"):
+        blocks.extend([dict(note, type="text"), {"type": "text", "bbox": [0.51, 0.751, 0.94, 0.79], "content": "More prose"}])
+        if case == "prose":
+            figure["content"].pop()
+    elif case == "barrier":
+        blocks.insert(1, {"type": "paragraph_title", "content": "Methods"})
+    elif case == "narrow":
+        figure["bbox"][2] = 0.49
+    elif case == "terminal":
+        lead["content"] += "."
+    elif case == "empty":
+        figure["content"].pop()
+        blocks.extend([{"type": "text", "bbox": [0.06, 0.761, 0.49, 0.8], "content": ""}, dict(note, type="text")])
+    elif case == "missing_index":
+        del lead["index"]
+    elif case == "anchored":
+        note["anchor"] = "note"
+    original = deepcopy(blocks)
+    assert not repair_pdf_layout([{"page_idx": 0, "blocks": blocks}])
+    assert blocks == original
+
+
+def test_slide_title_over_materialized_backdrop_is_preserved() -> None:
+    title = {"type": "paragraph_title", "bbox": [0.21, 0.22, 0.29, 0.24], "content": "Findings"}
+    image = {
+        "type": "image",
+        "bbox": [0, 0, 1, 1],
+        "content": [{"type": "image_body", "image_path": "poster.jpg"}, {"type": "image_caption", "content": "Fig. 1 | Study"}],
+    }
+    blocks = [title, image]
+    assert not repair_pdf_layout([{"page_idx": 0, "blocks": blocks}])
+    assert blocks == [title, image]
+
+
+@pytest.mark.parametrize("kind", ["text", "paragraph_title"])
+def test_separate_multi_panel_legend_keeps_its_own_text_and_styles(kind: str) -> None:
+    image = {"type": "image", "bbox": [0.7, 0.7, 0.86, 0.8], "content": [{"type": "image_body", "content": ""}]}
+    label = {"type": "text", "bbox": [0.7, 0.81, 0.86, 0.83], "content": "Panel label"}
+    lead = {"index": 2, "type": "text", "bbox": [0.06, 0.85, 0.49, 0.87], "content": _inline("Fig. 2 | Results")}
+    if kind == "paragraph_title":
+        lead.update(type=kind, level=2)
+    else:
+        lead["content"][0]["styles"] = ["bold"]
+    blocks = [
+        image,
+        label,
+        lead,
+        {"index": 3, "type": "text", "bbox": [0.06, 0.871, 0.49, 0.89], "content": "(A) Control. (B) Results"},
+        {"index": 4, "type": "text", "bbox": [0.51, 0.85, 0.94, 0.88], "content": "by group. (C) Summary."},
+    ]
+    blocks[3]["content"] = [{"type": "text", "content": blocks[3]["content"], "styles": ["bold"]}]
+    repair_pdf_layout([{"page_idx": 0, "blocks": blocks}])
+    assert "level" not in lead
+    assert len(blocks) == 5
+    assert len(image["content"]) == 1
+    assert lead["type"] == "text" and lead["content"][0]["styles"] == ["bold"]
+    assert blocks[3]["continues_from"] == {"page_idx": 0, "block_index": 2}
+    assert blocks[4]["continues_from"] == {"page_idx": 0, "block_index": 3}
+
+
+@pytest.mark.parametrize("panels", [1, 2])
+@pytest.mark.parametrize("continuation", ["and setup.", "1.5× the range."])
+def test_column_caption_follows_the_last_panel(panels: int, continuation: str) -> None:
+    lead = {"type": "chart_caption", "index": 1, "bbox": [0.06, 0.7, 0.49, 0.76], "content": _inline("Fig. 1 | Extraction")}
+    lead["content"][0]["styles"] = ["bold"]
+    tail = {"type": "chart_caption", "index": 3, "bbox": [0.51, 0.7, 0.94, 0.75], "content": _inline(continuation)}
+    body = {"type": "chart_body", "index": 0, "content": ""}
+    blocks = [{"index": 0, "type": "chart", "bbox": [0.06, 0.1, 0.94, 0.69], "content": [body, lead]}]
+    if panels == 2:
+        blocks[0]["bbox"][2] = 0.48
+        blocks.append({"index": 2, "type": "chart", "bbox": [0.52, 0.1, 0.94, 0.69], "content": [dict(body, index=2)]})
+    blocks[-1]["content"].append(tail)
+    pages = [{"page_idx": 0, "blocks": blocks}]
+    assert repair_pdf_layout(pages) == {0}
+    assert len(blocks) == panels
+    assert sum(len(b["content"]) for b in blocks) == panels + 2
+    assert lead["bbox"] == [0.06, 0.7, 0.49, 0.76]
+    assert tail["bbox"] == [0.51, 0.7, 0.94, 0.75]
+    assert tail["continues_from"] == {"page_idx": 0, "block_index": 0, "child_index": 1}
+    assert lead["content"][0]["styles"] == ["bold"]
+    assert inline_text(tail["content"]) == continuation
+    original = deepcopy(pages)
+    repair_pdf_layout(pages)
+    assert pages == original
+
+
+@pytest.mark.parametrize("case", ["complete", "new_label", "panel", "offset", "anchor", "footnote"])
+def test_independent_caption_blocks_remain_separate(case: str) -> None:
+    lead = {"type": "image_caption", "bbox": [0.06, 0.7, 0.49, 0.76], "content": "Fig. 1 | Extraction"}
+    tail = {"type": "image_caption", "bbox": [0.51, 0.7, 0.94, 0.75], "content": "and setup."}
+    if case == "complete":
+        lead["content"] += "."
+    elif case == "new_label":
+        tail["content"] = "fig. 2 | Other results"
+    elif case == "panel":
+        lead["content"] = "a, First panel"
+        tail["content"] = "b, Other results."
+    elif case == "offset":
+        tail["bbox"][1] = 0.73
+    elif case == "anchor":
+        tail["anchor"] = "other"
+    else:
+        tail["type"] = "image_footnote"
+    blocks = [{"index": 0, "type": "image", "bbox": [0.06, 0.1, 0.94, 0.69], "content": [{"type": "image_body"}, lead, tail]}]
+    original = deepcopy(blocks)
+    repair_pdf_layout([{"page_idx": 0, "blocks": blocks}])
+    assert blocks == original
+
+
+@pytest.mark.parametrize(
+    "end,start,linked",
+    [
+        ("see (Smith, 2025;", "Jones et al., 2024) describe", True),
+        ("see Smith, 2025;", "Jones et al., 2024) describe", False),
+        ("compared to Paper-", "Banana by one point. PaperBanana also", True),
+        ("compared to Paper-", "Banana by one point.", False),
+        ("using Nano Banana", "Pro and Alpha. Nano Banana Pro also", True),
+        ("using Nano Banana", "Pro and Alpha.", False),
+        ("while Gemini-3.1-Pro, GPT-5.2, and", "Qwen3-VL answer questions.", True),
+        ("while Gemini-3.1-Pro, GPT-5.2, and", "Results follow separately.", False),
+        ("while Gemini-3.1-Pro, GPT-5.2, and more.", "Qwen3-VL answers questions.", False),
+    ],
+)
+def test_pdf_wrap_needs_positive_evidence(end: str, start: str, linked: bool) -> None:
+    left = _text_block(0, end, [0.51, 0.8, 0.9, 0.9], [[0.51, 0.8, 0.9, 0.84], [0.51, 0.85, 0.9, 0.9]])
+    right = _text_block(0, start, [0.1, 0.1, 0.49, 0.2], [[0.1, 0.1, 0.49, 0.14], [0.1, 0.15, 0.49, 0.2]])
+    pages = [{"page_idx": 0, "blocks": [left]}, {"page_idx": 1, "blocks": [right]}]
+    merge_para_text_blocks(pages, figure_pages=set())
+    assert bool(right.get("continues_prev")) == linked
+
+
+def test_merge_para_text_blocks_does_not_add_continues_prev_when_continues_from_present() -> None:
+    previous = _text_block(0, "unfinished lead", [0.1, 0.7, 0.9, 0.8], [[0.1, 0.7, 0.9, 0.74], [0.1, 0.75, 0.9, 0.8]])
+    current = _text_block(0, "continuation tail.", [0.1, 0.1, 0.9, 0.2], [[0.1, 0.1, 0.9, 0.14], [0.1, 0.15, 0.9, 0.2]])
+    current["continues_from"] = {"page_idx": 0, "block_index": 99}
+    merge_para_text_blocks([{"page_idx": 0, "blocks": [previous]}, {"page_idx": 1, "blocks": [current]}], figure_pages=set())
+    assert "continues_prev" not in current
+
+
+def test_caption_columns_join_even_with_trailing_image_footnote() -> None:
+    lead = {"type": "image_caption", "index": 1, "bbox": [0.06, 0.7, 0.49, 0.76], "content": _inline("Fig. 1 | Extraction")}
+    tail = {"type": "image_caption", "index": 2, "bbox": [0.51, 0.7, 0.94, 0.75], "content": _inline("and setup.")}
+    note = {"type": "image_footnote", "index": 3, "bbox": [0.06, 0.77, 0.94, 0.80], "content": _inline("Source: lab.")}
+    blocks = [
+        {"index": 0, "type": "image", "bbox": [0.06, 0.1, 0.94, 0.69], "content": [{"type": "image_body", "index": 0, "content": ""}, lead, tail, note]}
+    ]
+    repair_pdf_layout([{"page_idx": 0, "blocks": blocks}])
+    assert tail["continues_from"] == {"page_idx": 0, "block_index": 0, "child_index": 1}
+
+
+@pytest.mark.parametrize("labels", [("A", "B", "C"), ("a", "b", "c")])
+def test_standalone_multipanel_legend_tolerates_trailing_margin_blocks(labels: tuple[str, str, str]) -> None:
+    a, b, c = labels
+    blocks = [
+        {"type": "image", "index": 0, "bbox": [0.08, 0.1, 0.92, 0.5], "content": [{"type": "image_body", "index": 0, "content": ""}]},
+        {"type": "text", "index": 1, "bbox": [0.08, 0.52, 0.49, 0.74], "content": _inline("Body paragraph.")},
+        {
+            "type": "text",
+            "index": 2,
+            "bbox": [0.08, 0.76, 0.49, 0.81],
+            "content": [{"type": "text", "content": "Fig. 2 | Overview.", "styles": ["bold"]}, {"type": "text", "content": f" ({a}) Part one;"}],
+        },
+        {"type": "text", "index": 3, "bbox": [0.08, 0.812, 0.49, 0.86], "content": _inline(f"({b}) part two")},
+        {"type": "text", "index": 4, "bbox": [0.51, 0.76, 0.92, 0.82], "content": _inline(f"and ({c}) final part.")},
+        {"type": "page_number", "index": 5, "bbox": [0.49, 0.93, 0.51, 0.95], "content": _inline("2")},
+    ]
+    repair_pdf_layout([{"page_idx": 0, "blocks": blocks}])
+    assert blocks[3]["continues_from"] == {"page_idx": 0, "block_index": 2}
+    assert blocks[4]["continues_from"] == {"page_idx": 0, "block_index": 3}

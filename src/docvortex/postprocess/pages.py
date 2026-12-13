@@ -10,11 +10,22 @@ from pydantic import TypeAdapter
 from .lists import fix_office_index_title_blocks, fix_office_paragraph_titles
 from .page_blocks import process_page_blocks
 from .paragraphs import merge_para_text_blocks
+from .pdf_figures import repair_pdf_layout
+from .pdf_footnotes import link_page_footnotes
 from ..content.table import merge_table
-from ..schema import ModelJson, PageInfo
+from ..schema import BlockType, ModelJson, PageInfo
 from ..foundation.language import _code_language_model_scope
 
 PAGE_INFO_LIST_ADAPTER = TypeAdapter(list[PageInfo])
+_CONTAINER_BLOCK_TYPES = {
+    BlockType.IMAGE,
+    BlockType.TABLE,
+    BlockType.CHART,
+    BlockType.CODE,
+    BlockType.LIST,
+    BlockType.INDEX,
+}
+_FIGURE_CAPTION_TYPES = {BlockType.IMAGE_CAPTION, BlockType.CHART_CAPTION}
 
 
 def _document_uses_bbox(model_list: list[list[dict[str, Any]]]) -> bool:
@@ -34,6 +45,7 @@ def _remove_private_block_metadata(block: dict[str, Any]) -> None:
         "label",
         "_reference_start",
         "_paragraph_boundary",
+        "_caption_fragment",
         "_native_annotation_parent_bbox",
         "_native_image_ready",
         "_pdf_structure",
@@ -80,6 +92,60 @@ def blocks_to_page_info(
     return PageInfo.model_validate(raw_page)
 
 
+def _sanitize_fragment_links(raw_pages: list[dict[str, Any]]) -> None:
+    """Drop invalid or dangling continues_from links produced by heuristics before strict validation."""
+    available: dict[tuple[int, int, int | None], str] = {}
+    claimed: set[tuple[int, int, int | None]] = set()
+    for page in raw_pages:
+        page_idx = page.get("page_idx")
+        blocks = page.get("blocks")
+        if type(page_idx) is not int or not isinstance(blocks, list):
+            continue
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            block_idx = block.get("index")
+            block_type = block.get("type")
+            fragments: list[tuple[int | None, dict[str, Any]]] = [(None, block)]
+            if block_type in _CONTAINER_BLOCK_TYPES and isinstance(block.get("content"), list):
+                fragments.extend(
+                    (child_idx, child)
+                    for child_idx, child in enumerate(block["content"])
+                    if isinstance(child, dict)
+                )
+            for child_index, fragment in fragments:
+                frag_type = fragment.get("type")
+                target = fragment.get("continues_from")
+                if target is not None:
+                    valid = False
+                    if (
+                        isinstance(target, dict)
+                        and set(target) <= {"page_idx", "block_index", "child_index"}
+                        and type(target.get("page_idx")) is int
+                        and target["page_idx"] >= 0
+                        and type(target.get("block_index")) is int
+                        and target["block_index"] >= 0
+                        and (target.get("child_index") is None or (type(target["child_index"]) is int and target["child_index"] >= 0))
+                        and not (child_index is not None and frag_type == BlockType.TEXT)
+                        and not fragment.get("anchor")
+                        and not fragment.get("continues_prev")
+                    ):
+                        key = (target["page_idx"], target["block_index"], target.get("child_index"))
+                        source_type = available.get(key)
+                        same_role = source_type is not None and (
+                            source_type == frag_type or {source_type, frag_type} <= _FIGURE_CAPTION_TYPES
+                        )
+                        page_gap = page_idx - target["page_idx"]
+                        allowed_gap = page_gap == 1 if frag_type == BlockType.PAGE_FOOTNOTE else page_gap == 0
+                        if same_role and allowed_gap and key not in claimed and (child_index is None) == (target.get("child_index") is None):
+                            claimed.add(key)
+                            valid = True
+                    if not valid:
+                        fragment.pop("continues_from", None)
+                if type(block_idx) is int and isinstance(frag_type, str):
+                    available[(page_idx, block_idx, child_index)] = frag_type
+
+
 def model_json_to_pages(model_json: ModelJson, *, structure_extension: dict | None = None) -> list[PageInfo]:
     """从严格 ModelJson 无副作用地构造可递归序列化的 PageInfo。"""
     page_indices = model_json.resolved_page_indices
@@ -99,14 +165,18 @@ def model_json_to_pages(model_json: ModelJson, *, structure_extension: dict | No
             for page_model_list, page_idx in zip(copied_model_list, page_indices, strict=True)
         ]
     if use_bbox:
-        merge_para_text_blocks(raw_pages)
+        figure_pages = repair_pdf_layout(raw_pages) if model_json.metadata.file_suffix == "pdf" else None
+        merge_para_text_blocks(raw_pages, figure_pages=figure_pages)
         merge_table(raw_pages)
+        if model_json.metadata.file_suffix == "pdf":
+            link_page_footnotes(raw_pages)
 
     if any("_pdf_structure" in block for page in raw_pages for block in page["blocks"]):
         from .pdf_structure import finish_structure_pages
 
         finish_structure_pages(raw_pages, structure_extension)
 
+    _sanitize_fragment_links(raw_pages)
     for page in raw_pages:
         for block in page["blocks"]:
             _remove_private_block_metadata(block)

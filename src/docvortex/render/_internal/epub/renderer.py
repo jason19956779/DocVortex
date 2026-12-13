@@ -1094,13 +1094,20 @@ def _resolve_document_title(middle_json: MiddleJson, explicit_title: str | None)
 def _stable_identifier(middle_json: MiddleJson, *, title: str, authors: tuple[str, ...], language: str) -> str:
     """由规范化 MiddleJson 和不随渲染时间变化的元数据生成稳定 UUID URN。"""
     document_payload = middle_json.model_dump(mode="json")
-    # 新增说明书签的默认空值不参与内容指纹，保留旧文档的确定性 EPUB 标识。
+    # Absent optional relations and annotation anchors preserve existing EPUB identifiers.
     for page in document_payload["pages"]:
-        for block in page["blocks"]:
+        pending = list(page["blocks"])
+        while pending:
+            block = pending.pop()
+            if block.get("continues_from") is None:
+                block.pop("continues_from", None)
             if block["type"] in {BlockType.IMAGE, BlockType.TABLE, BlockType.CHART, BlockType.CODE}:
                 for child in block["content"]:
                     if str(child["type"]).endswith(("caption", "footnote")) and child.get("anchor") is None:
                         child.pop("anchor", None)
+                pending.extend(block["content"])
+            elif block["type"] in {BlockType.LIST, BlockType.INDEX}:
+                pending.extend(block["content"])
     seed = json.dumps(
         {
             "middle_json": document_payload,

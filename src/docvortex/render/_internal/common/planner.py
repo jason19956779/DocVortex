@@ -15,6 +15,7 @@ from ....schema import (
     MERGE_TRANSPARENT_BLOCK_TYPES,
     BlockType,
     ContinuableTextBlockBase,
+    InlineContentBlock,
     ListBlock,
     MiddleJson,
     PageBlock,
@@ -22,6 +23,9 @@ from ....schema import (
     RefTextBlock,
     TableBlock,
     TextBlock,
+    ChartBlock,
+    CodeBlock,
+    ImageBlock,
 )
 
 
@@ -58,20 +62,112 @@ def build_render_plan(
         for page in copied.pages
     ]
     flattened = [planned for page in pages for planned in page]
-    _merge_continued_text_blocks(flattened, mode, copy_on_merge=owned)
+    linked_blocks = _merge_linked_fragments(flattened, mode)
+    _merge_continued_text_blocks(flattened, mode, linked_blocks=linked_blocks, copy_on_merge=owned)
     _merge_continued_list_blocks(flattened, mode, copy_on_merge=owned)
     if mode is RenderMode.DEFAULT:
-        _merge_continued_table_blocks(flattened)
+        _merge_continued_table_blocks(flattened, linked_blocks)
     return pages
 
 
-def _merge_continued_text_blocks(blocks: list[PlannedBlock], mode: RenderMode, *, copy_on_merge: bool = False) -> None:
+@dataclass(slots=True)
+class _Fragment:
+    parent: PlannedBlock
+    block: InlineContentBlock
+    child_index: int | None = None
+
+    @property
+    def source(self) -> SourceNode | None:
+        source = self.parent.sources
+        if source is None or self.child_index is None:
+            return source
+        return source.children[self.child_index]
+
+
+def _merge_linked_fragments(blocks: list[PlannedBlock], mode: RenderMode) -> set[int]:
+    """Reflow explicit continuations while keeping each physical source in the trace."""
+    addresses: dict[tuple[int, int, int | None], _Fragment] = {}
+    chains: dict[int, list[_Fragment]] = {}
+    for parent in blocks:
+        if parent.removed:
+            continue
+        block = parent.block
+        if isinstance(block, (ImageBlock, ChartBlock, TableBlock, CodeBlock)):
+            fragments = [
+                _Fragment(parent, child, i) for i, child in enumerate(block.content) if isinstance(child, InlineContentBlock)
+            ]
+        elif isinstance(block, InlineContentBlock):
+            fragments = [_Fragment(parent, block)]
+        else:
+            continue
+        for fragment in fragments:
+            target = getattr(fragment.block, "continues_from", None)
+            if target is not None and (mode is not RenderMode.FULL or target.page_idx == parent.page_idx):
+                previous = addresses.get((target.page_idx, target.block_index, target.child_index))
+                if previous is not None:
+                    chain = chains.pop(id(previous.block), [previous])
+                    chain.append(fragment)
+                    chains[id(fragment.block)] = chain
+            addresses[(parent.page_idx, block.index, fragment.child_index)] = fragment
+
+    removals: dict[int, tuple[PlannedBlock, set[int]]] = {}
+    linked_blocks = set()
+    for chain in chains.values():
+        linked_blocks.update(id(fragment.parent) for fragment in chain)
+        # Captions follow the final panel. Root text and notes stay at the first fragment.
+        destination = chain[0] if chain[0].child_index is None else chain[-1]
+        content = join_inline_spans(fragment.block.content for fragment in chain)
+        source = destination.source
+        if source is not None:
+            source.refs = [ref for fragment in chain if fragment.source is not None for ref in fragment.source.refs]
+        if isinstance(destination.block, TextBlock):
+            destination.parent.text_contents = [content]
+        else:
+            replacement = destination.block.model_copy(
+                update={"content": content, "continues_from": None, "anchor": getattr(chain[0].block, "anchor", None)}
+            )
+            if destination.child_index is None:
+                destination.parent.block = replacement
+            else:
+                parent = destination.parent
+                children = list(parent.block.content)
+                children[destination.child_index] = replacement
+                parent.block = parent.block.model_copy(update={"content": children})
+        for fragment in chain:
+            if fragment is destination:
+                continue
+            if fragment.child_index is None:
+                fragment.parent.removed = True
+            else:
+                _, indices = removals.setdefault(id(fragment.parent), (fragment.parent, set()))
+                indices.add(fragment.child_index)
+
+    for parent, indices in removals.values():
+        parent.block = parent.block.model_copy(
+            update={"content": [child for i, child in enumerate(parent.block.content) if i not in indices]}
+        )
+        if parent.sources is not None:
+            parent.sources.children = [node for i, node in enumerate(parent.sources.children) if i not in indices]
+    return linked_blocks
+
+
+def _merge_continued_text_blocks(
+    blocks: list[PlannedBlock],
+    mode: RenderMode,
+    *,
+    linked_blocks: set[int],
+    copy_on_merge: bool = False,
+) -> None:
     """将续文接入前序正文或正文列表直属末项，保留物理来源及 FULL 的跨页分段。"""
     previous_text: PlannedBlock | None = None
     previous_reference: PlannedBlock | None = None
     copied_lists: set[int] = set()
     for current in blocks:
         is_text = isinstance(current.block, TextBlock)
+        if is_text and id(current) in linked_blocks:
+            previous_text = None
+            previous_reference = None
+            continue
         is_reference = isinstance(current.block, RefTextBlock)
         previous = previous_text if is_text else previous_reference if is_reference else None
         anchored = is_text and isinstance(current.block.anchor, str) and bool(current.block.anchor.strip())
@@ -146,7 +242,7 @@ def _merge_continued_list_blocks(blocks: list[PlannedBlock], mode: RenderMode, *
             previous_list = previous_reference_list = current
 
 
-def _merge_continued_table_blocks(blocks: list[PlannedBlock]) -> None:
+def _merge_continued_table_blocks(blocks: list[PlannedBlock], linked_blocks: set[int]) -> None:
     """按最近原片段及相邻物理页消费续表标记，安全拼接到当前累计表。"""
     previous_fragment: PlannedBlock | None = None
     merge_target: PlannedBlock | None = None
@@ -159,6 +255,8 @@ def _merge_continued_table_blocks(blocks: list[PlannedBlock]) -> None:
             and previous_fragment is not None
             and previous_fragment.page_idx + 1 == current.page_idx
             and merge_target is not None
+            and id(current) not in linked_blocks
+            and id(merge_target) not in linked_blocks
         ):
             merged = _merge_table_content_with_columns(
                 merge_target.block.model_dump(mode="python", exclude_none=True),

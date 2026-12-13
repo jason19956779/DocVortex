@@ -180,6 +180,17 @@
           ],
           "default": null,
           "title": "Anchor"
+        },
+        "continues_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinuationTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -470,6 +481,17 @@
           ],
           "default": null,
           "title": "Anchor"
+        },
+        "continues_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinuationTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -664,6 +686,41 @@
         "content"
       ],
       "title": "CodeInlineSpan",
+      "type": "object"
+    },
+    "ContinuationTarget": {
+      "additionalProperties": false,
+      "description": "Address of the preceding fragment in the physical page tree.",
+      "properties": {
+        "page_idx": {
+          "minimum": 0,
+          "title": "Page Idx",
+          "type": "integer"
+        },
+        "block_index": {
+          "minimum": 0,
+          "title": "Block Index",
+          "type": "integer"
+        },
+        "child_index": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Child Index"
+        }
+      },
+      "required": [
+        "page_idx",
+        "block_index"
+      ],
+      "title": "ContinuationTarget",
       "type": "object"
     },
     "DocTitleBlock": {
@@ -1246,6 +1303,17 @@
           ],
           "default": null,
           "title": "Anchor"
+        },
+        "continues_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinuationTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -1822,6 +1890,17 @@
           ],
           "default": null,
           "title": "Anchor"
+        },
+        "continues_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinuationTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2233,6 +2312,17 @@
           ],
           "default": null,
           "title": "Anchor"
+        },
+        "continues_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinuationTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
@@ -2550,6 +2640,17 @@
           ],
           "default": null,
           "title": "Anchor"
+        },
+        "continues_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ContinuationTarget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
