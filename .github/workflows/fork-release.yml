@@ -1,0 +1,225 @@
+name: Fork Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag (optional; defaults to v<__version__>)'
+        required: false
+        type: string
+        default: ''
+      skip_ci:
+        description: 'Skip wheel test suites inside native-wheels.yml'
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark the GitHub release as a prerelease'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository != 'myhloli/DocVortex'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      commit_sha: ${{ steps.meta.outputs.commit_sha }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - id: meta
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION="$(python - <<'PY'
+          import ast
+          import pathlib
+          tree = ast.parse(pathlib.Path("src/docvortex/version.py").read_text(encoding="utf-8"))
+          for node in tree.body:
+              if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets):
+                  print(ast.literal_eval(node.value))
+                  raise SystemExit(0)
+          raise SystemExit("Could not find __version__ in src/docvortex/version.py")
+          PY
+          )"
+          EXPECTED_TAG="v${VERSION}"
+          if [ -n "$INPUT_TAG" ]; then
+            if [ "$INPUT_TAG" != "$EXPECTED_TAG" ]; then
+              echo "::error::Provided release_tag '$INPUT_TAG' does not match src/docvortex/version.py ('$EXPECTED_TAG')."
+              exit 1
+            fi
+            RELEASE_TAG="$INPUT_TAG"
+          else
+            RELEASE_TAG="$EXPECTED_TAG"
+          fi
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release '$RELEASE_TAG' already exists on $GITHUB_REPOSITORY; refusing to overwrite."
+            exit 1
+          fi
+          {
+            echo "version=$VERSION"
+            echo "release_tag=$RELEASE_TAG"
+            echo "commit_sha=$GITHUB_SHA"
+          } >> "$GITHUB_OUTPUT"
+
+  distributions:
+    if: github.repository != 'myhloli/DocVortex'
+    needs: prepare
+    uses: ./.github/workflows/native-wheels.yml
+    with:
+      skip_ci: ${{ inputs.skip_ci }}
+
+  release:
+    if: github.repository != 'myhloli/DocVortex'
+    needs: [prepare, distributions]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.14'
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist/
+      - name: Verify complete native-only release artifact set
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          python tools/verify_release_artifacts.py dist "$RELEASE_TAG"
+          uvx twine check dist/*.whl
+      - name: Generate SHA256SUMS.txt, release metadata, and release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          mkdir -p build
+          python - <<'PY'
+          import hashlib
+          import json
+          import os
+          from datetime import datetime, timezone
+          from email.parser import BytesParser
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          version = os.environ["VERSION"]
+          release_tag = os.environ["RELEASE_TAG"]
+          commit_sha = os.environ["COMMIT_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          dist_dir = Path("dist")
+
+          wheels = sorted(dist_dir.glob("*.whl"))
+          sums_lines = []
+          wheel_records = []
+          table_rows = []
+
+          for whl in wheels:
+              sha = hashlib.sha256(whl.read_bytes()).hexdigest()
+              sums_lines.append(f"{sha}  {whl.name}")
+              with ZipFile(whl) as zf:
+                  wheel_meta_name = next(n for n in zf.namelist() if n.endswith(".dist-info/WHEEL"))
+                  wheel_meta = BytesParser().parsebytes(zf.read(wheel_meta_name))
+              tags = wheel_meta.get_all("Tag") or []
+              platform_tag = tags[0].split("-")[-1] if tags else ""
+              # GitHub Releases replaces '+' with '.' in uploaded asset URLs.
+              asset_name = whl.name.replace("+", ".")
+              asset_url = f"https://github.com/{repo}/releases/download/{release_tag}/{asset_name}"
+              wheel_records.append(
+                  {
+                      "filename": whl.name,
+                      "github_asset_url": asset_url,
+                      "platform_tag": platform_tag,
+                      "sha256": sha,
+                  }
+              )
+              table_rows.append(f"| `{whl.name}` | `{platform_tag}` | `{sha}` |")
+
+          (dist_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8", newline="\n")
+          metadata = {
+              "schema_version": 1,
+              "package": "docvortex",
+              "version": version,
+              "tag": release_tag,
+              "commit": commit_sha,
+              "repository": repo,
+              "built_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "wheels": wheel_records,
+          }
+          (dist_dir / "release-metadata.json").write_text(
+              json.dumps(metadata, indent=2) + "\n", encoding="utf-8", newline="\n"
+          )
+
+          win_url = next((w["github_asset_url"] for w in wheel_records if w["platform_tag"] == "win_amd64"), "<win-url>")
+          linux_url = next(
+              (w["github_asset_url"] for w in wheel_records if w["platform_tag"] == "manylinux_2_28_x86_64"),
+              "<linux-url>",
+          )
+          notes = [
+              f"## DocVortex `{version}` (`{release_tag}`)",
+              "",
+              f"- Source commit: `{commit_sha}`",
+              f"- Repository: `{repo}`",
+              "",
+              "### Wheels",
+              "",
+              "| Filename | Platform Tag | SHA-256 |",
+              "| --- | --- | --- |",
+              *table_rows,
+              "",
+              "### Pin in MinerU",
+              "",
+              "```bash",
+              "scripts/update-docvortex.sh \\",
+              f"  --version {version} \\",
+              f"  --commit {commit_sha} \\",
+              f"  --tag {release_tag} \\",
+              f"  --wheel win_amd64={win_url} \\",
+              f"  --wheel manylinux_x86_64={linux_url} \\",
+              "  --pin",
+              "```",
+          ]
+          Path("build/release-notes.md").write_text("\n".join(notes) + "\n", encoding="utf-8", newline="\n")
+          PY
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release '$RELEASE_TAG' already exists; refusing to overwrite."
+            exit 1
+          fi
+          flags=(--target "$COMMIT_SHA" --title "$RELEASE_TAG" --notes-file build/release-notes.md)
+          if [ "$PRERELEASE" = "true" ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" dist/*.whl dist/SHA256SUMS.txt dist/release-metadata.json "${flags[@]}"

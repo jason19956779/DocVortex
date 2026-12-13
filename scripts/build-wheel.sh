@@ -100,13 +100,13 @@ if [ -n "$(git -C "$REPO_ROOT_NAT" status --porcelain --untracked-files=normal)"
 fi
 
 PYTHON_HOST=""
-if command -v python3 >/dev/null 2>&1; then
-  PYTHON_HOST="python3"
-elif command -v python >/dev/null 2>&1; then
-  PYTHON_HOST="python"
-elif [ -n "$PYTHON_SPEC" ]; then
-  PYTHON_HOST="$PYTHON_SPEC"
-fi
+for cand in python3 python "$PYTHON_SPEC"; do
+  [ -n "$cand" ] || continue
+  if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >/dev/null 2>&1; then
+    PYTHON_HOST="$cand"
+    break
+  fi
+done
 
 SOURCE_VERSION="$(
   if [ -n "$PYTHON_HOST" ]; then
