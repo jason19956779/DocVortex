@@ -73,7 +73,7 @@ jobs:
           disabled: ${{ vars.DOCVORTEX_DISABLE_CARGO_CACHE == '1' }}
       - name: Cache cibuildwheel Python downloads
         if: runner.os == 'Windows'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~\AppData\Local\pypa\cibuildwheel\Cache
           key: cibw-cache-${{ matrix.name }}-cp311-v1
@@ -86,7 +86,7 @@ jobs:
           echo "CIBW_CONTAINER_ENGINE=docker; create_args: --volume $RUNNER_TEMP/docvortex-cargo:/opt/docvortex-cargo --volume $RUNNER_TEMP/docvortex-rustup:/opt/docvortex-rustup --volume $RUNNER_TEMP/docvortex-target:/opt/docvortex-target" >> "$GITHUB_ENV"
       - name: Cache manylinux toolchain and Cargo dependencies
         if: runner.os == 'Linux' && vars.DOCVORTEX_DISABLE_CARGO_CACHE != '1'
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ runner.temp }}/docvortex-cargo
