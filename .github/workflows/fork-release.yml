@@ -338,7 +338,17 @@ jobs:
             echo "::error::Release '$RELEASE_TAG' already exists; refusing to overwrite."
             exit 1
           fi
-          flags=(--target "$COMMIT_SHA" --title "$RELEASE_TAG" --notes "Release $RELEASE_TAG from commit $COMMIT_SHA")
+          # Reserve a new tag, or verify a pre-created tag before attaching any assets.
+          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --silent; then
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$RELEASE_TAG" -f sha="$COMMIT_SHA" --silent
+          fi
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$RELEASE_TAG" --jq .sha)
+          if [[ "$actual" != "$COMMIT_SHA" ]]; then
+            echo "::error::Tag $RELEASE_TAG points to $actual, expected $COMMIT_SHA"
+            exit 1
+          fi
+          flags=(--verify-tag --target "$COMMIT_SHA" --title "$RELEASE_TAG" --notes "Release $RELEASE_TAG from commit $COMMIT_SHA")
           if [ "$PRERELEASE" = "true" ]; then
             flags+=(--prerelease)
           fi
