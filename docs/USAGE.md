@@ -663,6 +663,35 @@ depend on the source. Normal parsing also retains source properties in
 `metadata.document`, including original PDF properties across page selections.
 See the [metadata guide](METADATA.md) for fields and per-format coverage.
 
+## Hybrid PDF deterministic post-processing
+
+Hosts such as MinerU can call `docvortex.postprocess.hybrid` (also re-exported from
+`docvortex.postprocess`) to run deterministic Stage 1B role projection, caption split planning,
+shaded-container extraction, and structural paragraph continuation gating while plugging in an
+external text-continuation classifier:
+
+```python
+from docvortex.postprocess.hybrid import (
+    ContinuationResolver,
+    ParagraphCandidate,
+    extract_shaded_container_rects,
+    plan_caption_split,
+    project_hybrid_middle_json,
+)
+
+middle_json, report = project_hybrid_middle_json(
+    model_json,
+    continuation_resolver=my_resolver,
+    resolver_mode="hybrid",
+    page_containers=page_containers,
+)
+```
+
+`project_hybrid_middle_json()` keeps `DocVortex` free of ML weights, deep-copies
+`ModelJson` metadata and extensions, falls back to `model_json_to_middle_json()` on
+Tagged PDFs (`docvortex_pdf_structure`), and maps `"uncertain"` resolver outcomes
+conservatively to separate blocks.
+
 ## Output semantics and integration
 
 PDF export does not reproduce the original page drawing instructions. With the
@@ -691,4 +720,4 @@ From 0.5.16, `docvortex.analyzers.pdf.is_generated_cjk_space` exposes the eviden
 check for ignoring generated spaces at Chinese text boundaries. The optional
 `Char.is_generated` field preserves character provenance; the function does not
 modify source records. Hosts using this interface require DocVortex 0.5.16 or
-later. Native protocol 34 requires matching Python source and extension versions.
+later. Native protocol 53 requires matching Python source and extension versions.

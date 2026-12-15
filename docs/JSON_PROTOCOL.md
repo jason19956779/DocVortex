@@ -54,8 +54,8 @@ producer; applications provide their own genuine identity when creating document
 
 DocVortex preserves `extensions` as JSON and does not depend on MinerU enums.
 MinerU validates `extensions.mineru` only when present. It records actual
-`tier` (`flash/basic/standard/advanced`) and resolved `parse_mode` (`txt/ocr`).
-Internal efforts `flash/medium/high/xhigh` map to those tiers respectively.
+`tier` (`flash/basic/standard/advanced/hybrid`) and resolved `parse_mode` (`txt/ocr`).
+Internal efforts `flash/medium/high/xhigh/hybrid` map to those tiers respectively.
 Requested settings, `auto`, `effort`, and a duplicate `mineru_version` are not stored.
 
 Loading native results in MinerU does not require a MinerU extension. Reading,

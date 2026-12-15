@@ -34,6 +34,7 @@ DocVortex 是一个独立的 Python 文档解析与转换引擎。它读取文�
 
 ## 版本更新
 
+- **0.8.6+mineru.10** — 新增确定性 Hybrid PDF 后处理模块（`docvortex.postprocess.hybrid`、`project_hybrid_middle_json` 与可插拔 `ContinuationResolver` 接口）、阴影容器提取、紧邻题注切分规划、图表与脚注后处理（`pdf_figures.py`、`pdf_footnotes.py`），以及 Schema 2.0 `continues_from` 续接片段。
 - **0.8** — 支持将长截图和含超长页面的 PDF 拆为常规分页的 PDF，便于后续 OCR 处理。
 - **0.7** — 支持逐页评估原生 PDF 的布局置信度，改进了带横线且列间文字错行的表格解析，并保留单元格内的文字样式。
 - **0.6** — 各平台均依赖 Rust 原生内核，并新增 Tagged PDF 和 PDF/UA 原生解析支持。
@@ -187,6 +188,4 @@ uv build --wheel
 
 ## 许可证
 
-DocVortex 项目代码采用
-[MIT 许可证](https://github.com/myhloli/DocVortex/blob/main/LICENSE.md)。
-随包分发的第三方组件各自保留原有许可证。
+DocVortex 源码采用 [MIT 许可证](https://github.com/myhloli/DocVortex/blob/main/LICENSE.md)（包分发元数据声明为 `MIT AND Apache-2.0 AND BSD-3-Clause`），随包分发的第三方组件各自保留原有许可证。

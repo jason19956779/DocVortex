@@ -39,7 +39,6 @@ Intel Macs are not supported. Releases provide platform wheels only, with a requ
 Rust native extension; PyPy, free-threaded Python, pure Python wheels and sdist installs
 are not supported. The current checkout ignores `DOCVORTEX_BUILD_NATIVE` and
 `DOCVORTEX_COMPUTE_BACKEND` for all values, without modifying the variables or warning.
-This compatibility fix is not released yet; the published 0.6.0 package still rejects these variables.
 If the package is missing, install it into the
 chosen environment with `python -m pip install docvortex`. The examples use the
 public SDK available in DocVortex 0.4.2. For a repository task, verify that imports
@@ -65,7 +64,9 @@ use `python -m docvortex.cli` with the same arguments.
 | Presentations | `ppt`, `pptx` |
 | Spreadsheets and delimited tables | `xls`, `xlsx`, `csv`, `tsv` |
 | OpenDocument | `odt`, `ods`, `odp` |
-| Books, HTML documents and fixed-layout documents | `epub`, `html`, `ofd` |
+| E-books | `epub` |
+| Web documents and archives | `html`, `htm`, `shtml`, `mhtml`, `mht` |
+| Fixed-layout documents | `ofd` |
 
 | Output format argument | Typical extension |
 | --- | --- |
@@ -84,8 +85,7 @@ or a Bundle when it must travel with its assets.
 
 ## PDF decisions
 
-DocVortex does not classify PDFs automatically or switch to OCR. When native text
-availability is uncertain, classify explicitly:
+By default (`parse_mode="auto"`), `parse()` and `convert()` classify untagged PDF pages automatically and raise `DocumentError("pdf_ocr_unsupported")` when OCR is needed (without running OCR). Set `parse_mode="txt"` to force native parsing, or classify explicitly before parsing:
 
 ```bash
 docvortex classify report.pdf
@@ -108,8 +108,9 @@ are invalid. Omit page selection for other formats: they are parsed whole, and a
 nonempty PDF page selection is rejected for them.
 
 PDF export defaults to block layout restoration for PDF sources with complete
-page geometry; text remains selectable, while tables and charts prefer region
-images. Other sources (including OFD) and older PDF results use semantic reflow.
+page geometry; text remains selectable, and tables prefer parsed HTML with selectable
+text and vector borders (falling back to region images when HTML is missing or unrenderable),
+while charts retain region images. Other sources (including OFD) and older PDF results use semantic reflow.
 Use `--pdf-layout original` to require PDF geometry or `--pdf-layout reflow` to
 request semantic reflow. Fonts and line breaks remain approximate; independent
 rotated text and lossless reconstruction are not supported. See the usage guide

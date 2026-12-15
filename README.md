@@ -34,6 +34,7 @@ DocVortex is a standalone Python engine for parsing and converting documents. It
 
 ## What's new
 
+- **0.8.6+mineru.10** — Added deterministic Hybrid PDF post-processing (`docvortex.postprocess.hybrid` and `project_hybrid_middle_json` with pluggable `ContinuationResolver`), shaded-container extraction, caption split planning, figure/footnote post-processing (`pdf_figures.py`, `pdf_footnotes.py`), and `continues_from` linked text fragments in Schema 2.0.
 - **0.8** — Prepare long screenshots and PDFs with very tall pages as multipage PDFs for downstream OCR.
 - **0.7** — Assess native PDF layout confidence page by page, recover ruled tables with staggered text across columns, and preserve styles within table cells.
 - **0.6** — The Rust native core became required on all platforms, and native parsing gained support for Tagged PDF and PDF/UA.
@@ -188,6 +189,4 @@ include a reproducible command and a sample document you can share in
 
 ## License
 
-DocVortex project code is released under the
-[MIT License](https://github.com/myhloli/DocVortex/blob/main/LICENSE.md).
-Bundled third-party components retain their own licenses.
+DocVortex Python and Rust source code is licensed under [MIT](https://github.com/myhloli/DocVortex/blob/main/LICENSE.md) (package distribution metadata declares `MIT AND Apache-2.0 AND BSD-3-Clause`). Bundled third-party components retain their own licenses.

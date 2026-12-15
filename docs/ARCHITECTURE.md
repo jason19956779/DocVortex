@@ -39,7 +39,7 @@ exports the result. The major package boundaries are:
 
 - `document`: source preparation, document access and PDF primitives/handle lifetime.
 - `analyzers`: format-specific interpretation and ModelJson construction.
-- `postprocess`: deterministic transformation into the common document representation.
+- `postprocess`: deterministic transformation into the common document representation (`pages.py`, `paragraphs.py`, `pdf_figures.py`, `pdf_footnotes.py`), plus `postprocess/hybrid` (`views`, `roles`, `segmentation`, `stage1b`, `paragraphs`, `projection`) exposing `project_hybrid_middle_json` and the pluggable `ContinuationResolver` hook with zero ML weights.
 - `render`: output-format layout and rendering.
 - `export`: materialized files and result bundles.
 - `schema`, `result`, `assets`: document protocols, stage results and asset ownership.
@@ -73,24 +73,19 @@ Subsequent numeric geometry conversion can release the GIL after reading finishe
 The extension is required; missing, unloadable or incompatible binaries fail with
 installation guidance. The current source ignores the retired `DOCVORTEX_COMPUTE_BACKEND`
 and `DOCVORTEX_BUILD_NATIVE` variables regardless of their values.
-This compatibility fix is not released yet; the published 0.6.0 package still rejects these variables.
-Computation errors propagate. The current private protocol is **36**. Rebuild an
+Computation errors propagate. The current private protocol is **53**. Rebuild an
 editable extension after changing native sources and restart existing processes. Module-only refactors
 preserve the protocol and all Python-visible registrations.
 
-Within the binding crate, `lib.rs` declares modules and registers the existing flat
-Python extension interface. Rust modules do not become Python submodules:
+Within the binding crate, `lib.rs` currently declares 42 internal modules and registers the
+existing flat Python extension interface (`docvortex._native`). Rust modules do not become Python submodules:
 
-| Module | Responsibility |
-| --- | --- |
-| `geometry` | Character geometry, coordinate conversion, visual runs, anchor pairs and coordinate-object reuse |
-| `statistics` | Ordered clustering, typography and lane-gap statistics |
-| `tables` | Table kernels, column accumulation, row geometry and note-metric state |
-| `spatial` | Baseline indices, title gaps, neighboring lines and annotation geometry |
-| `scripts` | Script-role classification and inline pairing |
-| `dedup` | Duplicate-paint, hidden-text and mapping-run candidates |
-| `conversion` | Shared box extraction, tuple conversion and transport aliases |
-| `pdfium` | Borrowed PDFium calls and bounded character batches |
+| Domain | Modules (`rust/docvortex-python/src/`) | Responsibility |
+| --- | --- | --- |
+| Classification & PDFium | `classification`, `pdfium`, `snapshot`, `profile_context` | Borrowed PDFium calls, character batches, page snapshots, and PDF classification |
+| Geometry & layout | `geometry`, `geometry_document`, `geometry_risk`, `geometry_runs`, `spatial`, `marker_geometry`, `fill_bands`, `rule_graphics`, `rule_tail`, `image_numeric`, `image_partition`, `pixels`, `graphic_numeric`, `conversion` | Box/run geometry, baseline/gap checks, fill bands, vector rules, image cut planning, and transport aliases |
+| Text, styles & typography | `text_pipeline`, `text_projection`, `tight_text`, `typography_owned`, `inline_styles`, `fonts`, `glyph_patch`, `math_words`, `unmapped_ink`, `dedup`, `fraction_rules`, `script_snapshot`, `scripts` | Text projection, tight spans, inline styling, fonts, math/fraction/script pairing, and duplicate/unmapped ink detection |
+| Tables & formats | `tables`, `table_candidates`, `table_merge`, `table_pending`, `table_rows`, `column_cache`, `statistics`, `spreadsheet_regions`, `ofd_tables`, `ofd_text_geometry`, `rtf_groups` | Table corridors/rows/merges, lane statistics, spreadsheet regions, and OFD/RTF native kernels |
 
 Keep binding helpers internal to the crate. New functions and methods must include
 Chinese comments explaining their responsibility. Place numeric kernels in the core
