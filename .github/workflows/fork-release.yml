@@ -1,6 +1,8 @@
 name: Fork Release
 
 on:
+  push:
+    tags: ['build/docvortex-*']
   workflow_dispatch:
     inputs:
       release_tag:
@@ -29,7 +31,7 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.repository != 'myhloli/DocVortex'
+    if: github.repository != 'myhloli/DocVortex' && (github.event_name == 'workflow_dispatch' || (github.repository == 'jason19956779/DocVortex' && github.event.created))
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -62,6 +64,10 @@ jobs:
           raise SystemExit("Could not find __version__ in src/docvortex/version.py")
           PY
           )"
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "build/docvortex-$VERSION" ]]; then
+            echo "::error::Build tag must match the source version."
+            exit 1
+          fi
           EXPECTED_TAG="v${VERSION}"
           if [ -n "$INPUT_TAG" ]; then
             if [ "$INPUT_TAG" != "$EXPECTED_TAG" ]; then
@@ -192,6 +198,9 @@ jobs:
         run: |
           uv venv --python "${{ matrix.smoke }}"
           uv run --no-project --python .venv python -c "import pathlib, subprocess, sys; wheels=list(pathlib.Path('wheelhouse').glob('*.whl')); assert len(wheels)==1, wheels; subprocess.check_call(['uv', 'pip', 'install', '--python', sys.executable, str(wheels[0]), 'pytest<9.2', 'pytest-xdist>=3.8,<4', 'psutil', 'pypdfium2==5.13.0'])"
+      - name: Verify Hybrid projection against installed wheel
+        if: ${{ !inputs.skip_ci }}
+        run: uv run --no-project --python .venv python -m pytest tests/test_replay_pdf_integrated.py tests/test_replay_pdf_paragraphs.py tests/test_replay_pdf_roles.py tests/test_replay_pdf_segmentation.py tests/test_replay_pdf_stage1b.py tests/test_replay_pdf_views.py -q
       - name: Verify installed wheel and real parsing
         if: ${{ !inputs.skip_ci }}
         run: uv run --no-project --python .venv python tools/verify_native_wheel.py demo/pdfs/demo2.pdf
