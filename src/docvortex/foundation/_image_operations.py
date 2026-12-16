@@ -40,24 +40,35 @@ def _encode_rgb_as_jpeg_bytes(image: np.ndarray) -> bytes:
         return output.getvalue()
 
 
+def crop_rgb_as_jpeg_bytes(
+    np_image: np.ndarray,
+    page_bbox: BBox,
+    angle: int,
+) -> bytes:
+    """从页面原图按像素框裁剪，按视觉块方向回正后编码为 JPEG 字节。"""
+    image_h, image_w = np_image.shape[:2]
+    image_bbox = normalize_to_int_bbox(page_bbox, image_size=(image_h, image_w))
+    if image_bbox is None:
+        return b""
+    x0, y0, x1, y1 = image_bbox
+    crop_rgb = np_image[y0:y1, x0:x1].copy()
+    if crop_rgb.size == 0:
+        return b""
+
+    crop_rgb = rotate_image_to_upright(crop_rgb, angle)
+    try:
+        return _encode_rgb_as_jpeg_bytes(crop_rgb)
+    except OSError:
+        return b""
+
+
 def encode_crop_as_jpeg_data_uri(
     np_image: np.ndarray,
     page_bbox: BBox,
     angle: int,
 ) -> str:
     """从页面原图按像素框裁剪，按视觉块方向回正后编码为 JPEG data URI。"""
-    image_h, image_w = np_image.shape[:2]
-    image_bbox = normalize_to_int_bbox(page_bbox, image_size=(image_h, image_w))
-    if image_bbox is None:
-        return ""
-    x0, y0, x1, y1 = image_bbox
-    crop_rgb = np_image[y0:y1, x0:x1].copy()
-    if crop_rgb.size == 0:
-        return ""
-
-    crop_rgb = rotate_image_to_upright(crop_rgb, angle)
-    try:
-        encoded = _encode_rgb_as_jpeg_bytes(crop_rgb)
-    except OSError:
+    encoded = crop_rgb_as_jpeg_bytes(np_image, page_bbox, angle)
+    if not encoded:
         return ""
     return f"data:image/jpeg;base64,{base64.b64encode(encoded).decode('ascii')}"

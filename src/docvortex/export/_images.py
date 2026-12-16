@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import PurePosixPath
+from typing import Any
 from urllib.parse import unquote
 
 from ..assets import AssetStore, parse_image_data_uri_strict, validate_image_payload, validate_image_sidecar_path
 from ..content.tree import iter_child_blocks
+from ..foundation._pdf_layout import LAYOUT_EXTENSION
 from ..schema import (
     AlgorithmBodyBlock,
     BlockBase,
@@ -31,6 +35,68 @@ _HTML_IMAGE_SOURCE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 _IMAGE_EXTENSIONS = frozenset({"jpg", "jpeg", "png", "gif", "webp", "bmp", "tiff", "svg"})
+ASSET_MANIFEST_EXTENSION = "docvortex_asset_manifest"
+
+
+def _normalize_quarter_turn_angle(angle: Any) -> int:
+    """Normalize visual block rotation angle to 0/90/180/270 without importing NumPy."""
+    try:
+        normalized_angle = int(float(angle or 0)) % 360
+    except (TypeError, ValueError):
+        return 0
+    return normalized_angle if normalized_angle in {0, 90, 180, 270} else 0
+
+
+def _resolve_manifest_pagination(container: object) -> dict[str, Any] | None:
+    """Read optional long-page pagination metadata from layout or manifest extensions."""
+    if not isinstance(container, dict):
+        return None
+    pagination = container.get("pagination")
+    return deepcopy(pagination) if isinstance(pagination, dict) else None
+
+
+def _resolve_manifest_render_options(layout_ext: object) -> tuple[int, bool, int]:
+    """Read persisted PDF crop render parameters or fall back to DocVortex defaults."""
+    if isinstance(layout_ext, dict):
+        render = layout_ext.get("render")
+        if isinstance(render, dict):
+            dpi = render.get("dpi")
+            auto_upscale = render.get("auto_upscale")
+            max_upscale_dpi = render.get("max_upscale_dpi")
+            if (
+                type(dpi) is int
+                and dpi > 0
+                and type(auto_upscale) is bool
+                and type(max_upscale_dpi) is int
+                and max_upscale_dpi > 0
+            ):
+                return dpi, auto_upscale, max_upscale_dpi
+    from ..document.pdf.raster import _resolve_render_options
+
+    return _resolve_render_options(None, None, None)
+
+
+def _layout_page_lookups(layout_ext: object) -> tuple[dict[int, dict[str, int]], dict[int, set[str]]]:
+    rotations_by_page: dict[int, dict[str, int]] = {}
+    non_crop_by_page: dict[int, set[str]] = {}
+    if not isinstance(layout_ext, dict):
+        return rotations_by_page, non_crop_by_page
+    pages = layout_ext.get("pages")
+    if not isinstance(pages, list):
+        return rotations_by_page, non_crop_by_page
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        page_idx = page.get("page_idx")
+        if type(page_idx) is not int:
+            continue
+        rotations = page.get("image_rotations")
+        if isinstance(rotations, dict):
+            rotations_by_page[page_idx] = {str(key): int(val) for key, val in rotations.items() if type(val) is int}
+        non_crops = page.get("non_crop_images")
+        if isinstance(non_crops, list):
+            non_crop_by_page[page_idx] = {str(item) for item in non_crops}
+    return rotations_by_page, non_crop_by_page
 
 
 def _register_image(
@@ -118,6 +184,26 @@ def _materialize_owned_images(
 ) -> tuple[MiddleJson, AssetStore]:
     """原地物化内部独占文档，始终复制素材索引；失败后的局部文档由调用方丢弃。"""
     result = assets.copy() if assets is not None else AssetStore()
+    is_pdf = document.metadata.file_suffix == "pdf"
+    manifest_assets: dict[str, dict[str, Any]] = {}
+    existing_assets: dict[str, Any] = {}
+    existing_manifest: Any = None
+    layout_ext: Any = None
+    rotations_by_page: dict[int, dict[str, int]] = {}
+    non_crop_by_page: dict[int, set[str]] = {}
+    dpi = 0
+    auto_upscale = True
+    max_upscale_dpi = 0
+    if is_pdf:
+        existing_manifest = document.extensions.get(ASSET_MANIFEST_EXTENSION)
+        if isinstance(existing_manifest, dict) and existing_manifest.get("version") == 1:
+            raw_existing = existing_manifest.get("assets")
+            if isinstance(raw_existing, dict):
+                existing_assets = raw_existing
+        layout_ext = document.extensions.get(LAYOUT_EXTENSION)
+        dpi, auto_upscale, max_upscale_dpi = _resolve_manifest_render_options(layout_ext)
+        rotations_by_page, non_crop_by_page = _layout_page_lookups(layout_ext)
+
     for page in document.pages:
         pending = [(block, block) for block in reversed(page.blocks)]
         while pending:
@@ -139,9 +225,92 @@ def _materialize_owned_images(
                     block.image_url = None
                 elif image_resolver is None and block.image_path and block.image_path in result:
                     block.image_url = None
+                if is_pdf and block.image_path and block.image_path in result and block.image_path not in manifest_assets:
+                    payload = result[block.image_path]
+                    digest = hashlib.sha256(payload).hexdigest()
+                    existing_entry = existing_assets.get(block.image_path)
+                    if (
+                        isinstance(existing_entry, dict)
+                        and existing_entry.get("kind") in {"pdf_crop", "non_crop"}
+                        and existing_entry.get("sha256") == digest
+                        and existing_entry.get("bytes") == len(payload)
+                    ):
+                        manifest_assets[block.image_path] = deepcopy(existing_entry)
+                    else:
+                        ext = PurePosixPath(block.image_path).suffix.lstrip(".").lower()
+                        crop_bbox = block.bbox if block.bbox is not None else owner.bbox
+                        non_crop_set = non_crop_by_page.get(page.page_idx, set())
+                        is_pdf_crop = (
+                            ext in {"jpg", "jpeg"}
+                            and crop_bbox is not None
+                            and (block.index is None or str(block.index) not in non_crop_set)
+                            and (owner.index is None or str(owner.index) not in non_crop_set)
+                        )
+                        if is_pdf_crop:
+                            assert crop_bbox is not None
+                            rot_map = rotations_by_page.get(page.page_idx, {})
+                            raw_angle = rot_map.get(str(block.index), rot_map.get(str(owner.index), 0))
+                            angle = _normalize_quarter_turn_angle(raw_angle)
+                            manifest_assets[block.image_path] = {
+                                "kind": "pdf_crop",
+                                "sha256": digest,
+                                "bytes": len(payload),
+                                "page_idx": page.page_idx,
+                                "block_type": str(owner.type),
+                                "bbox": [float(coord) for coord in crop_bbox],
+                                "angle": angle,
+                                "dpi": dpi,
+                                "auto_upscale": auto_upscale,
+                                "max_upscale_dpi": max_upscale_dpi,
+                            }
+                        else:
+                            manifest_assets[block.image_path] = {
+                                "kind": "non_crop",
+                                "sha256": digest,
+                                "bytes": len(payload),
+                            }
+                elif is_pdf and block.image_path and block.image_path not in manifest_assets:
+                    existing_entry = existing_assets.get(block.image_path)
+                    if isinstance(existing_entry, dict):
+                        manifest_assets[block.image_path] = deepcopy(existing_entry)
             if isinstance(block, (ImageBodyBlock, TableBodyBlock, ChartBodyBlock)):
                 block.content = _materialize_markup(
                     block.content, result, page_idx=page.page_idx, owner=owner, asset_resolver=asset_resolver
                 )
             pending.extend((child, owner) for child in reversed(list(iter_child_blocks(block))))
+    if is_pdf:
+        for path, payload in result.items():
+            if path in manifest_assets:
+                continue
+            digest = hashlib.sha256(payload).hexdigest()
+            existing_entry = existing_assets.get(path)
+            if (
+                isinstance(existing_entry, dict)
+                and existing_entry.get("kind") in {"pdf_crop", "non_crop"}
+                and existing_entry.get("sha256") == digest
+                and existing_entry.get("bytes") == len(payload)
+            ):
+                manifest_assets[path] = deepcopy(existing_entry)
+            else:
+                manifest_assets[path] = {"kind": "non_crop", "sha256": digest, "bytes": len(payload)}
+        if manifest_assets or ASSET_MANIFEST_EXTENSION in document.extensions:
+            manifest_payload: dict[str, Any] = {
+                "version": 1,
+                "assets": dict(sorted(manifest_assets.items())),
+            }
+            pagination_meta = _resolve_manifest_pagination(layout_ext)
+            if pagination_meta is None:
+                pagination_meta = _resolve_manifest_pagination(existing_manifest)
+            if pagination_meta is not None:
+                manifest_payload["pagination"] = pagination_meta
+            document.extensions[ASSET_MANIFEST_EXTENSION] = manifest_payload
     return document, result
+
+
+def attach_pdf_asset_manifest(middle_json: MiddleJson) -> None:
+    """Populate `extensions['docvortex_asset_manifest']` on an in-memory PDF MiddleJson without mutating pages."""
+    if middle_json.metadata.file_suffix != "pdf":
+        return
+    materialized, _ = _materialize_images(middle_json)
+    if ASSET_MANIFEST_EXTENSION in materialized.extensions:
+        middle_json.extensions[ASSET_MANIFEST_EXTENSION] = materialized.extensions[ASSET_MANIFEST_EXTENSION]

@@ -85,7 +85,10 @@ def attach_visual_block_images_from_pdf(
     window_size: int = 64,
     timeout: int | None = None,
     threads: int | None = None,
-    session=None,
+    session: Any = None,
+    dpi: int | None = None,
+    auto_upscale: bool | None = None,
+    max_upscale_dpi: int | None = None,
 ) -> None:
     """按当前 PDF 全部物理页的视觉块需求原地补图；页图由本函数释放，文档仍归调用方。"""
     from .images import _load_visual_crops_from_pdf_bytes_range, get_pdf_render_backend
@@ -97,7 +100,7 @@ def attach_visual_block_images_from_pdf(
         raise ValueError(f"PDF visual crop page count mismatch: model_list={len(model_list)}, document={document.page_count}")
 
     prepared_visuals = [_prepare_page_visual_blocks(page) for page in model_list]
-    dpi, auto_upscale, max_upscale_dpi = _resolve_render_options(None, None, None)
+    dpi, auto_upscale, max_upscale_dpi = _resolve_render_options(dpi, auto_upscale, max_upscale_dpi)
     image_bytes = {
         index: estimate_page_image_bytes(
             document.page_size(index), dpi, auto_upscale=auto_upscale, max_upscale_dpi=max_upscale_dpi
@@ -242,7 +245,12 @@ def _collapse_image_blocks(
     page_model_list[:] = retained_blocks
 
 
-def _attach_owned_bitmap_crops(visual_blocks, bitmap, native, page_index):
+def _attach_owned_bitmap_crops(
+    visual_blocks: list[tuple[int, dict[str, Any]]],
+    bitmap: tuple[bytes, int, int, int, int],
+    native: Any,
+    page_index: int,
+) -> None:
     """直接裁剪独立位图，复用原框归一化与 JPEG 编码；原生计算错误明确传播。"""
     import base64
 

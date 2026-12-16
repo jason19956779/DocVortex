@@ -22,6 +22,7 @@ class PreparedSource:
     data: bytes
     file_suffix: FileSuffix
     source_context: HtmlSourceContext | None = None
+    original_data: bytes | None = None
     page_index_map: list[int] | None = None
     broken_page_indices: tuple[int, ...] = ()
     document: PDFDocument | None = None
@@ -97,6 +98,7 @@ def prepare_source(
             prepared.metadata_warnings = tuple(warnings)
             indices = parse_page_range(page_range, document.page_count)
             if indices != list(range(document.page_count)):
+                prepared.original_data = data
                 keep_structure = preserve_pdf_structure and document._get_structure() is not None
                 rewrite = safe_rewrite_pdf_bytes_with_pdfium_result(data, page_indices=indices)
                 prepared.data = rewrite.pdf_bytes or data

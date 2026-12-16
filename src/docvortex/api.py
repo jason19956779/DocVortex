@@ -81,10 +81,18 @@ def analyze(
                 # 正文读取器仍负责输入有效性；可选属性提取失败不能阻断正文解析。
                 metadata_diagnostics = (Diagnostic(exc.code, str(exc)),)
         if prepared.file_suffix == "pdf":
-            from .document.pdf.layout import LAYOUT_EXTENSION, attach_layout_image_rotations, extract_layout_geometry
+            from .document.pdf.hidden_text import PDF_AUDIT_EXTENSION, build_pdf_audit_extension
+            from .document.pdf.layout import (
+                LAYOUT_EXTENSION,
+                attach_layout_image_rotations,
+                attach_layout_render_options,
+                extract_layout_geometry,
+            )
+            from .document.pdf.raster import _resolve_render_options
             from .document.pdf.visuals import attach_visual_block_images_from_pdf
 
             assert prepared.document is not None
+            extensions[PDF_AUDIT_EXTENSION] = build_pdf_audit_extension(prepared.original_data or prepared.data)
             pdf_model = models.PdfModel()
             tagged = (
                 pdf_model._prepare_structure(prepared.document) if pdf_structure == "auto" and parse_mode != "ocr" else None
@@ -110,8 +118,16 @@ def analyze(
             )
             native_diagnostics += pdf_model.diagnostics
             extensions.update(pdf_model.extensions)
-            attach_visual_block_images_from_pdf(prepared.document, pages)
+            dpi, auto_upscale, max_upscale_dpi = _resolve_render_options(None, None, None)
+            attach_visual_block_images_from_pdf(
+                prepared.document,
+                pages,
+                dpi=dpi,
+                auto_upscale=auto_upscale,
+                max_upscale_dpi=max_upscale_dpi,
+            )
             attach_layout_image_rotations(geometry, pages, prepared.page_index_map)
+            attach_layout_render_options(geometry, dpi=dpi, auto_upscale=auto_upscale, max_upscale_dpi=max_upscale_dpi)
         elif prepared.file_suffix == "ofd":
             ofd_model = models.OfdModel()
             pages = ofd_model.predict(BytesIO(prepared.data))

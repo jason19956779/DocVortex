@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import base64
+from hashlib import sha256
 from typing import get_type_hints
 
 import pytest
 
 from docvortex.assets import AssetStore
-from docvortex.export import materialize_middle, validate_materialized_assets
+from docvortex.export import materialize_middle, rematerialize_pdf_assets, validate_materialized_assets
 from docvortex.public_api import PUBLIC_API
 from docvortex.schema import MiddleJson
 
@@ -58,7 +59,26 @@ def test_public_export_preserves_payloads_geometry_and_code() -> None:
     validate_materialized_assets(exported, assets)
     assert set(assets) == {"images/page_4_table_2.jpg", "images/page_4_table_image_2_1.jpg"}
     assert all(payload == image for payload in assets.values())
-    assert exported.extensions == middle.extensions
+    assert all(exported.extensions.get(k) == v for k, v in middle.extensions.items())
+    manifest = exported.extensions["docvortex_asset_manifest"]
+    assert manifest["version"] == 1
+    digest = sha256(image).hexdigest()
+    crop_entry = manifest["assets"]["images/page_4_table_2.jpg"]
+    assert crop_entry["kind"] == "pdf_crop"
+    assert crop_entry["sha256"] == digest
+    assert crop_entry["bytes"] == len(image)
+    assert crop_entry["page_idx"] == 4
+    assert crop_entry["block_type"] == "table"
+    assert crop_entry["bbox"] == [0.1, 0.1, 0.4, 0.5]
+    assert crop_entry["angle"] == 270
+    assert isinstance(crop_entry["dpi"], int) and crop_entry["dpi"] > 0
+    assert isinstance(crop_entry["auto_upscale"], bool)
+    assert isinstance(crop_entry["max_upscale_dpi"], int) and crop_entry["max_upscale_dpi"] > 0
+    assert manifest["assets"]["images/page_4_table_image_2_1.jpg"] == {
+        "kind": "non_crop",
+        "sha256": digest,
+        "bytes": len(image),
+    }
     assert exported.pages[0].blocks[1].content[0].content == markup
     assert middle.to_json() == before
     repeated, copied_assets = materialize_middle(exported, assets)
@@ -66,6 +86,14 @@ def test_public_export_preserves_payloads_geometry_and_code() -> None:
     assert copied_assets is not assets
     with pytest.raises(ValueError, match="Missing materialized asset"):
         validate_materialized_assets(exported, AssetStore())
-    assert set(PUBLIC_API["docvortex.export"]) == {"embed_html_images", "materialize_middle", "validate_materialized_assets"}
+    assert set(PUBLIC_API["docvortex.export"]) == {
+        "AssetIntegrityError",
+        "attach_pdf_asset_manifest",
+        "embed_html_images",
+        "materialize_middle",
+        "rematerialize_pdf_assets",
+        "validate_materialized_assets",
+    }
     assert get_type_hints(materialize_middle)["return"] == tuple[MiddleJson, AssetStore]
+    assert get_type_hints(rematerialize_pdf_assets)["return"] == dict[str, bytes]
     assert get_type_hints(validate_materialized_assets)["return"] is type(None)
