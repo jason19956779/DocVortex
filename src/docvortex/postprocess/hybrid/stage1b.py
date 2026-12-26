@@ -176,6 +176,7 @@ def apply_stage1b_roles(
 ) -> dict[str, Any]:
     """Apply deterministic Stage 1B role & container isolation to scratch pre-merge pages."""
     reclassified: list[dict[str, Any]] = []
+    isolated: list[dict[str, Any]] = []
     visual_labels: list[str] = []
     swallowed_footers: list[str] = []
 
@@ -227,7 +228,7 @@ def apply_stage1b_roles(
                         swallowed_footers.append(f"{page_idx}/{block['index']}")
                         break
 
-        # Signal 3: Native PDF non-white shaded container boxes (aside panels and colored top banners).
+        # Signal 3: Native PDF non-white shaded container boxes (top banners as header; body panels isolated as text).
         page_rects = containers.get(page_idx)
         if page_rects:
             for block in blocks:
@@ -236,11 +237,16 @@ def apply_stage1b_roles(
                 bbox = normalize_bbox(block.get("bbox"))
                 if not bbox or not _is_enclosed_by_any(bbox, page_rects):
                     continue
-                new_type = BlockType.HEADER if bbox[3] <= 0.12 else BlockType.ASIDE_TEXT
-                block["type"] = new_type
-                reclassified.append(
-                    {"id": f"{page_idx}/{block['index']}", "new_type": new_type, "reason": "shaded_container"}
-                )
+                if bbox[3] <= 0.12:
+                    block["type"] = BlockType.HEADER
+                    reclassified.append(
+                        {"id": f"{page_idx}/{block['index']}", "new_type": BlockType.HEADER, "reason": "shaded_container"}
+                    )
+                else:
+                    # Keep body shaded containers visible as text while isolating them from body paragraph merging.
+                    block["_stage1b_isolated"] = True
+                    block["_caption_fragment"] = True
+                    isolated.append({"id": f"{page_idx}/{block['index']}", "reason": "shaded_container"})
 
         # Signal 2: Visual containment & strict caption lead + pitch-matched right-column continuation.
         if body_pitch is not None:
@@ -257,15 +263,11 @@ def apply_stage1b_roles(
                     visual_labels.append(f"{page_idx}/{block['index']}")
                     continue
                 if _CAP_STRICT.match(_safe_text(block)):
-                    block["type"] = BlockType.ASIDE_TEXT
+                    # Keep strict captions visible as text while isolating them from body paragraph merging.
+                    block["_stage1b_isolated"] = True
+                    block["_caption_fragment"] = True
                     promoted_leads.append(block)
-                    reclassified.append(
-                        {
-                            "id": f"{page_idx}/{block['index']}",
-                            "new_type": BlockType.ASIDE_TEXT,
-                            "reason": "strict_caption_lead",
-                        }
-                    )
+                    isolated.append({"id": f"{page_idx}/{block['index']}", "reason": "strict_caption_lead"})
 
             for lead in promoted_leads:
                 lead_box = normalize_bbox(lead.get("bbox"))
@@ -284,17 +286,15 @@ def apply_stage1b_roles(
                     ):
                         other_pitch = _pitch(other)
                         if other_pitch is not None and other_pitch <= 0.96 * body_pitch:
-                            other["type"] = BlockType.ASIDE_TEXT
-                            reclassified.append(
-                                {
-                                    "id": f"{page_idx}/{other['index']}",
-                                    "new_type": BlockType.ASIDE_TEXT,
-                                    "reason": "strict_caption_continuation",
-                                }
+                            other["_stage1b_isolated"] = True
+                            other["_caption_fragment"] = True
+                            isolated.append(
+                                {"id": f"{page_idx}/{other['index']}", "reason": "strict_caption_continuation"}
                             )
 
     return {
         "reclassified": reclassified,
+        "isolated": isolated,
         "visual_labels": visual_labels,
         "swallowed_footers": swallowed_footers,
         "repeating_bands": bands,

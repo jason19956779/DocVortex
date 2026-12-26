@@ -26,6 +26,7 @@ from ..paragraphs import (
     _normalized_text_content,
     _virtual_single_line_bbox,
 )
+from .views import SKIP
 
 Block = dict[str, Any]
 Pages = list[Block]
@@ -362,6 +363,68 @@ def _evaluate_geometry(
     )
 
 
+def _same_page_isolated_bridge(
+    pages_by_idx: dict[int, list[Block]],
+    cur_key: str,
+    cand_key: str,
+) -> tuple[int, int] | None:
+    """Return (page_idx, block_index) when cur_key can bridge same-page _stage1b_isolated block(s) to cand_key."""
+    if cur_key.count("/") != 1 or cand_key.count("/") != 1:
+        return None
+    try:
+        cur_page_s, cur_idx_s = cur_key.split("/")
+        prev_page_s, prev_idx_s = cand_key.split("/")
+        cur_page, cur_idx = int(cur_page_s), int(cur_idx_s)
+        prev_page, prev_idx = int(prev_page_s), int(prev_idx_s)
+    except ValueError:
+        return None
+    if prev_page != cur_page:
+        return None
+    page_blocks = pages_by_idx.get(cur_page)
+    if not isinstance(page_blocks, list):
+        return None
+
+    prev_pos: int | None = None
+    cur_pos: int | None = None
+    for pos, blk in enumerate(page_blocks):
+        if not isinstance(blk, dict):
+            continue
+        bidx = blk.get("index")
+        if bidx == prev_idx:
+            prev_pos = pos
+        elif bidx == cur_idx:
+            cur_pos = pos
+    if prev_pos is None or cur_pos is None or prev_pos >= cur_pos:
+        return None
+
+    prev_block = page_blocks[prev_pos]
+    cur_block = page_blocks[cur_pos]
+    if prev_block.get("type") != BlockType.TEXT or cur_block.get("type") != BlockType.TEXT:
+        return None
+    if (
+        cur_block.get("anchor")
+        or cur_block.get("continues_from") is not None
+        or cur_block.get("_caption_fragment")
+        or cur_block.get("_stage1b_isolated")
+        or prev_block.get("_stage1b_isolated")
+        or prev_block.get("_caption_fragment")
+    ):
+        return None
+
+    saw_isolated = False
+    for between in page_blocks[prev_pos + 1 : cur_pos]:
+        if not isinstance(between, dict):
+            return None
+        btype = between.get("type")
+        if btype == BlockType.TEXT:
+            if not between.get("_stage1b_isolated"):
+                return None
+            saw_isolated = True
+        elif btype not in SKIP:
+            return None
+    return (prev_page, prev_idx) if saw_isolated else None
+
+
 def extract_paragraph_candidates(
     pages: Pages,
     figure_pages: set[int],
@@ -388,7 +451,9 @@ def extract_paragraph_candidates(
         if reason not in {"accepted", "predicate_rejected"}:
             continue
         cand_addr = row.get("candidate")
-        if not cand_addr or full[key].get("candidate") != cand_addr:
+        if not cand_addr:
+            continue
+        if full[key].get("candidate") != cand_addr and _same_page_isolated_bridge(pages_by_idx, key, cand_addr) is None:
             continue
 
         resolved_cur = _resolve_block_by_address(pages_by_idx, key)
@@ -401,6 +466,7 @@ def extract_paragraph_candidates(
             continue
         if (
             cur_block.get("_caption_fragment")
+            or cur_block.get("_stage1b_isolated")
             or cur_block.get("_paragraph_boundary")
             or cur_block.get("_reference_start") is not None
             or cur_block.get("anchor")
@@ -648,11 +714,12 @@ def resolve_paragraph_continuations(
         if resolved is None:
             continue
         _, _, block = resolved
-        currently_joined = bool(block.get("continues_prev"))
+        currently_joined = bool(block.get("continues_prev") or block.get("continues_from"))
         if currently_joined:
             if mode != "disabled" and not candidate.previous_ends_sentence:
                 if candidate.previous_line_count > 1 and 0.0 < candidate.previous_line_fill_ratio < 0.50:
                     block.pop("continues_prev", None)
+                    block.pop("continues_from", None)
                     decisions.append(
                         _decision_record(
                             candidate,
@@ -666,6 +733,7 @@ def resolve_paragraph_continuations(
                     veto_dec, veto_extra = _normalize_resolver_output(resolver(candidate))
                     if veto_dec == "separate" and float(veto_extra.get("p_boundary", 0.0)) >= _BASELINE_VETO_MIN_P_BOUNDARY:
                         block.pop("continues_prev", None)
+                        block.pop("continues_from", None)
                         decisions.append(
                             _decision_record(
                                 candidate,
@@ -686,7 +754,14 @@ def resolve_paragraph_continuations(
             )
             continue
 
-        if _is_filtered_veto(block, full.get(candidate.key, {}), filtered.get(candidate.key, {})):
+        filtered_row = filtered.get(candidate.key, {})
+        bridge_target = (
+            _same_page_isolated_bridge(pages_by_idx, candidate.key, candidate.candidate)
+            if (not block.get("_caption_fragment") and not block.get("_stage1b_isolated"))
+            else None
+        )
+        can_bridge = bridge_target is not None and filtered_row.get("reason") in {"accepted", "predicate_rejected"}
+        if not can_bridge and _is_filtered_veto(block, full.get(candidate.key, {}), filtered_row):
             decisions.append(
                 _decision_record(
                     candidate,
@@ -775,6 +850,11 @@ def resolve_paragraph_continuations(
                 block["continues_prev"] = True
                 rescued.append(candidate.key)
                 applied = True
+            elif bridge_target is not None:
+                block.pop("continues_prev", None)
+                block["continues_from"] = {"page_idx": bridge_target[0], "block_index": bridge_target[1]}
+                rescued.append(candidate.key)
+                applied = True
             else:
                 source = f"{source}:unreachable"
 
@@ -802,6 +882,7 @@ __all__ = [
     "ContinuationResolver",
     "ParagraphCandidate",
     "ResolverMode",
+    "_same_page_isolated_bridge",
     "extract_paragraph_candidates",
     "resolve_paragraph_continuations",
 ]

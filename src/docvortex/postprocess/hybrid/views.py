@@ -59,6 +59,9 @@ def _trace(pages: Pages, figures: set[int], *, filtered: bool) -> dict[str, Bloc
         for block in page["blocks"]:
             key = _id(idx, block)
             role = block["type"]
+            if filtered and block.get("_stage1b_isolated"):
+                events.append({"id": key, "skip": "stage1b_isolated"})
+                continue
             if role in (SKIP if filtered else TEXT_MERGE_TRANSPARENT_TYPES) and not block.get("_caption_fragment"):
                 events.append({"id": key, "skip": role})
                 if filtered:

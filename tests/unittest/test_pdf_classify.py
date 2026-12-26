@@ -281,3 +281,51 @@ def test_synthetic_flash_fixture_classification_regression() -> None:
 
     with PDFDocument(str(SYNTHETIC_FLASH_PDF)) as pdf_doc:
         assert pdf_doc.classify() == "txt"
+
+
+def test_ascii_punct_ignores_homogeneous_dot_leaders_but_flags_mixed_gibberish() -> None:
+    """均质点线引导符（如表格/附录目录）不应触发 OCR，混合标点乱码必须继续触发 OCR。"""
+    dot_leader_sample = [
+        {
+            "page_index": 5,
+            "cleaned_text": "SectionA" * 50 + (")" + "." * 332) * 8,
+        }
+    ]
+    assert pdf_classify._get_sampled_ascii_punct_signal_from_samples(dot_leader_sample)["triggered"] is False
+
+    mixed_gibberish_sample = [
+        {
+            "page_index": 0,
+            "cleaned_text": "\"#$%&'(!)!*+*,-./0!,1!23.4*25.6!12*7,-8!/1/094.4:/*/(!" * 6,
+        }
+    ]
+    assert pdf_classify._get_sampled_ascii_punct_signal_from_samples(mixed_gibberish_sample)["triggered"] is True
+
+
+def test_unicode_map_error_signal_distinguishes_localized_figures_from_document_wide_damage() -> None:
+    """多页文档中仅少数图表页存在映射错误且总比例未超严重阈值时保持 TXT；整篇或短文档损坏仍判 OCR。"""
+
+    def _mk_samples(page_pairs: list[tuple[int, int]]) -> list[dict[str, int]]:
+        return [
+            {"page_index": idx, "char_count": total, "unicode_map_error_count": errs}
+            for idx, (total, errs) in enumerate(page_pairs)
+        ]
+
+    # 3/10 figure pages, 5.4% overall -> localized, stays TXT
+    localized = _mk_samples([(2500, 0)] * 7 + [(2500, 450)] * 3)
+    sig_loc = pdf_classify._get_unicode_map_error_signal_from_samples(localized)
+    assert sig_loc["affected_pages"] == 3
+    assert sig_loc["non_empty_pages"] == 10
+    assert sig_loc["triggered"] is False
+
+    # 10/10 pages affected, 5.4% overall -> document-wide, triggers OCR
+    doc_wide = _mk_samples([(2500, 135)] * 10)
+    assert pdf_classify._get_unicode_map_error_signal_from_samples(doc_wide)["triggered"] is True
+
+    # 1/10 page severely broken, 20% overall (>= 15%) -> severe, triggers OCR
+    severe = _mk_samples([(1000, 0)] * 9 + [(3000, 2400)])
+    assert pdf_classify._get_unicode_map_error_signal_from_samples(severe)["triggered"] is True
+
+    # Short 2-page PDF with 1 broken page, 6% overall (< 4 pages) -> conservative OCR
+    short_doc = _mk_samples([(2500, 0), (2500, 300)])
+    assert pdf_classify._get_unicode_map_error_signal_from_samples(short_doc)["triggered"] is True

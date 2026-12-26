@@ -26,6 +26,8 @@ _CLOSING_PUNCTUATION = frozenset(",.;:!?%")
 # 明确的复合词前缀与连接词只用于保守保留硬连字符，不承担语言识别或词典分词。
 _COMPOUND_PREFIXES = frozenset({"open", "non", "self", "cross", "anti", "pre", "post", "co", "semi", "multi", "quasi"})
 _COMPOUND_CONNECTORS = frozenset({"of", "the", "to", "and", "in", "for", "on", "by", "with"})
+_RIGHT_COMPOUND_CONNECTOR_RE = re.compile(r"^([a-z]+)-")
+_SUSPENDED_HYPHEN_NEXT_RE = re.compile(r"^(?:and|or|nor|versus|vs\.?|to)\s+[A-Za-z]+-[A-Za-z]+", re.IGNORECASE)
 # 只投影已有的行内样式标记，不把任意 HTML 或公式解析为可改写内容。
 _INLINE_STYLE_TAG_RE = re.compile(r"</?(?:sup|sub|b|strong|i|em|u|s|del|strike)\b[^>]*>", re.IGNORECASE)
 
@@ -98,8 +100,16 @@ def resolve_text_line_boundary(
         return processed_content, ""
     if is_hyphen_at_line_end(processed_content):
         previous_word = re.search(r"([A-Za-z]+)[-\u00ad\u2010\u2011\u2043]$", processed_content)
+        if (
+            previous_word is not None
+            and len(previous_word[1]) >= 2
+            and processed_content.endswith("-")
+            and _SUSPENDED_HYPHEN_NEXT_RE.match(stripped_next) is not None
+        ):
+            return processed_content, " "
         # GLGE-difficult 等缩写复合词的连接符有语义，不能当作普通断词符删除。
         acronym = previous_word is not None and len(previous_word[1]) > 1 and previous_word[1].isupper()
+        right_connector = _RIGHT_COMPOUND_CONNECTOR_RE.match(stripped_next)
         hard_compound = (
             previous_word is not None
             and processed_content.endswith("-")
@@ -110,6 +120,7 @@ def resolve_text_line_boundary(
                     and previous_word.start() > 0
                     and processed_content[previous_word.start() - 1] == "-"
                 )
+                or (right_connector is not None and right_connector[1] in _COMPOUND_CONNECTORS)
             )
         )
         if has_repeated_split_word(processed_content, stripped_next) or (

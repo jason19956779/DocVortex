@@ -55,7 +55,8 @@ def test_new_pair_keeps_enclosed_text_and_geometry() -> None:
     assert chain["boxes"] == [b["bbox"] for b in pages[-1]["blocks"][2:]]
     assert "4/1" in roles["body"]
     assert roles["inventory"]["4/1"]["role"] == "text"
-    assert _profile(pages[:2])["body_pitch"] is None
+    assert _profile(pages[:2])["body_pitch"] == 0.016
+    assert _profile([*pages[:2], {"page_idx": 2, "blocks": []}])["body_pitch"] is None
 
 
 @pytest.mark.parametrize(

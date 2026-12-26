@@ -46,6 +46,7 @@ def _remove_private_block_metadata(block: dict[str, Any]) -> None:
         "_reference_start",
         "_paragraph_boundary",
         "_caption_fragment",
+        "_stage1b_isolated",
         "_native_annotation_parent_bbox",
         "_native_image_ready",
         "_pdf_structure",
@@ -125,7 +126,10 @@ def _sanitize_fragment_links(raw_pages: list[dict[str, Any]]) -> None:
                         and target["page_idx"] >= 0
                         and type(target.get("block_index")) is int
                         and target["block_index"] >= 0
-                        and (target.get("child_index") is None or (type(target["child_index"]) is int and target["child_index"] >= 0))
+                        and (
+                            target.get("child_index") is None
+                            or (type(target["child_index"]) is int and target["child_index"] >= 0)
+                        )
                         and not (child_index is not None and frag_type == BlockType.TEXT)
                         and not fragment.get("anchor")
                         and not fragment.get("continues_prev")
@@ -137,7 +141,12 @@ def _sanitize_fragment_links(raw_pages: list[dict[str, Any]]) -> None:
                         )
                         page_gap = page_idx - target["page_idx"]
                         allowed_gap = page_gap == 1 if frag_type == BlockType.PAGE_FOOTNOTE else page_gap == 0
-                        if same_role and allowed_gap and key not in claimed and (child_index is None) == (target.get("child_index") is None):
+                        if (
+                            same_role
+                            and allowed_gap
+                            and key not in claimed
+                            and (child_index is None) == (target.get("child_index") is None)
+                        ):
                             claimed.add(key)
                             valid = True
                     if not valid:

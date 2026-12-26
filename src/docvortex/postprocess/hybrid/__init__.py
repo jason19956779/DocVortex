@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .headings import apply_hybrid_heading_hierarchy, compute_outline_base_level
 from .paragraphs import (
     BoundaryKind,
     ContinuationDecision,
@@ -12,6 +13,7 @@ from .paragraphs import (
     resolve_paragraph_continuations,
 )
 from .projection import project_hybrid_middle_json
+from .refinement import apply_hybrid_refinements
 from .segmentation import plan_caption_split
 from .stage1b import apply_stage1b_roles, extract_shaded_container_rects
 
@@ -21,7 +23,10 @@ __all__ = [
     "ContinuationResolver",
     "ParagraphCandidate",
     "ResolverMode",
+    "apply_hybrid_heading_hierarchy",
+    "apply_hybrid_refinements",
     "apply_stage1b_roles",
+    "compute_outline_base_level",
     "extract_paragraph_candidates",
     "extract_shaded_container_rects",
     "plan_caption_split",

@@ -50,17 +50,30 @@ def _pitch(block: Block) -> float | None:
 
 
 def _profile(pages: Pages) -> Block:
-    # One vote per page. Short fragments and numbered legends cannot set the baseline.
+    # One vote per page for full documents; short (<3 page) slices fall back to available qualifying blocks.
     samples: dict[str, float] = {}
+    all_pitches: list[float] = []
     for page in pages:
         pitches = [
             p
             for b in page["blocks"]
             if b["type"] == "text" and len(b.get("lines") or []) >= 4 and not LABEL.match(_text(b)) and (p := _pitch(b))
         ]
+        all_pitches.extend(pitches)
         if len(pitches) >= 2:
             samples[str(page["page_idx"])] = median(pitches)
-    return {"page_pitch": samples, "body_pitch": median(samples.values()) if len(samples) >= 3 else None}
+    if len(samples) >= 3:
+        body_pitch: float | None = median(samples.values())
+    elif len(pages) < 3:
+        if samples:
+            body_pitch = median(samples.values())
+        elif len(all_pitches) >= 2:
+            body_pitch = median(all_pitches)
+        else:
+            body_pitch = None
+    else:
+        body_pitch = None
+    return {"page_pitch": samples, "body_pitch": body_pitch}
 
 
 def _inside(block: Block, visual: Block) -> bool:

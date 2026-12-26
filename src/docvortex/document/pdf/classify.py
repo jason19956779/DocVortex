@@ -21,6 +21,9 @@ HIGH_IMAGE_COVERAGE_THRESHOLD = 0.8
 TEXT_QUALITY_MIN_CHARS = 300
 TEXT_QUALITY_BAD_THRESHOLD = 0.03
 UNICODE_MAP_ERROR_RATIO_THRESHOLD = 0.04
+UNICODE_MAP_ERROR_SEVERE_RATIO_THRESHOLD = 0.15
+UNICODE_MAP_ERROR_LOCALIZED_MIN_PAGES = 4
+UNICODE_MAP_ERROR_MIN_AFFECTED_PAGE_RATIO = 0.50
 CID_FONT_USAGE_RATIO_THRESHOLD = 0.01
 CID_FONT_USAGE_COUNT_THRESHOLD = 30
 LATIN_CJK_FONT_USAGE_RATIO_THRESHOLD = 0.01
@@ -39,6 +42,7 @@ ASCII_PUNCT_RUN_MIN_LENGTH = 4
 SUSPICIOUS_ASCII_PUNCT_MIN_TEXT_CHARS = 100
 SUSPICIOUS_ASCII_PUNCT_RATIO_THRESHOLD = 0.25
 SUSPICIOUS_ASCII_PUNCT_RUN_RATIO_THRESHOLD = 0.10
+_REPEATED_SAME_PUNCT_RUN_RE = re.compile(r"([!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~])\1{3,}")
 SUSPICIOUS_CROSS_SCRIPT_MIN_TEXT_CHARS = 300
 SUSPICIOUS_CROSS_SCRIPT_MIN_CJK_CHARS = 100
 SUSPICIOUS_CROSS_SCRIPT_MIN_OTHER_SCRIPT_CHARS = 120
@@ -123,7 +127,7 @@ def classify(pdf_doc: pdfium.PdfDocument, pdf_bytes: bytes) -> str:
                 return "ocr"
 
             unicode_map_error_signal = _get_unicode_map_error_signal_from_samples(text_samples)
-            if unicode_map_error_signal["unicode_map_error_ratio"] >= UNICODE_MAP_ERROR_RATIO_THRESHOLD:
+            if unicode_map_error_signal["triggered"]:
                 logger.debug(
                     "Classify PDF as OCR due to PDFium Unicode map errors: "
                     f"errors={unicode_map_error_signal['unicode_map_error_count']}, "
@@ -389,22 +393,42 @@ def _get_text_quality_signal_from_samples(text_samples: list[dict[str, Any]]) ->
 
 
 def _get_unicode_map_error_signal_from_samples(text_samples: list[dict[str, Any]]) -> dict[str, Any]:
-    """统计 PDFium 字符级 Unicode 映射失败比例，用于识别无法可靠抽取的乱码文本。"""
+    """统计 PDFium 字符级 Unicode 映射失败比例，并区分局部图表页与整份文档字体损坏。"""
     total_chars = 0
     unicode_map_error_count = 0
+    non_empty_pages = 0
+    affected_pages = 0
 
     for text_sample in text_samples:
-        total_chars += text_sample["char_count"]
-        unicode_map_error_count += text_sample["unicode_map_error_count"]
+        page_chars = text_sample["char_count"]
+        page_errors = text_sample["unicode_map_error_count"]
+        total_chars += page_chars
+        unicode_map_error_count += page_errors
+        if page_chars > 0:
+            non_empty_pages += 1
+            if (page_errors / page_chars) >= UNICODE_MAP_ERROR_RATIO_THRESHOLD:
+                affected_pages += 1
 
     unicode_map_error_ratio = 0.0
     if total_chars > 0:
         unicode_map_error_ratio = unicode_map_error_count / total_chars
+    affected_page_ratio = affected_pages / non_empty_pages if non_empty_pages > 0 else 0.0
+    triggered = unicode_map_error_ratio >= UNICODE_MAP_ERROR_SEVERE_RATIO_THRESHOLD or (
+        unicode_map_error_ratio >= UNICODE_MAP_ERROR_RATIO_THRESHOLD
+        and (
+            non_empty_pages < UNICODE_MAP_ERROR_LOCALIZED_MIN_PAGES
+            or affected_page_ratio >= UNICODE_MAP_ERROR_MIN_AFFECTED_PAGE_RATIO
+        )
+    )
 
     return {
         "total_chars": total_chars,
         "unicode_map_error_count": unicode_map_error_count,
         "unicode_map_error_ratio": unicode_map_error_ratio,
+        "non_empty_pages": non_empty_pages,
+        "affected_pages": affected_pages,
+        "affected_page_ratio": affected_page_ratio,
+        "triggered": triggered,
     }
 
 
@@ -764,7 +788,7 @@ def _get_sampled_ascii_punct_signal_from_samples(text_samples: list[dict[str, An
 
     for text_sample in text_samples:
         page_index = text_sample.get("page_index")
-        cleaned_text = text_sample["cleaned_text"]
+        cleaned_text = _REPEATED_SAME_PUNCT_RUN_RE.sub(r"\1", text_sample["cleaned_text"])
         cleaned_text_chars = len(cleaned_text)
         ascii_punct_count = sum(1 for char in cleaned_text if char in ASCII_PUNCT_CHARS)
         ascii_punct_run_chars = _count_ascii_punct_run_chars(cleaned_text)

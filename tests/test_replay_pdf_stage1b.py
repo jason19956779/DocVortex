@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from docvortex.render import render_markdown
-from docvortex.schema import BlockType, ModelJson
+from docvortex.schema import BlockType, ContinuationTarget, ModelJson
 from tools.replay_pdf_integrated import project
 from tools.replay_pdf_stage1b import apply_stage1b_roles, extract_shaded_container_rects
 
@@ -139,11 +139,16 @@ def test_signal2_strict_captions_diagram_labels_and_prose_counterexamples() -> N
     assert pages[0]["blocks"][3]["type"] == BlockType.TEXT
     assert pages[0]["blocks"][3]["_caption_fragment"] is True
 
-    by_id = {r["id"]: r for r in rep["reclassified"]}
-    assert by_id["0/4"]["new_type"] == BlockType.ASIDE_TEXT
-    assert by_id["0/4"]["reason"] == "strict_caption_lead"
-    assert by_id["0/5"]["new_type"] == BlockType.ASIDE_TEXT
-    assert by_id["0/5"]["reason"] == "strict_caption_continuation"
+    isolated_by_id = {r["id"]: r for r in rep["isolated"]}
+    assert isolated_by_id["0/4"]["reason"] == "strict_caption_lead"
+    assert isolated_by_id["0/5"]["reason"] == "strict_caption_continuation"
+    assert pages[0]["blocks"][4]["type"] == BlockType.TEXT
+    assert pages[0]["blocks"][4]["_stage1b_isolated"] is True
+    assert pages[0]["blocks"][4]["_caption_fragment"] is True
+    assert pages[0]["blocks"][5]["type"] == BlockType.TEXT
+    assert pages[0]["blocks"][5]["_stage1b_isolated"] is True
+    assert pages[0]["blocks"][5]["_caption_fragment"] is True
+    assert rep["reclassified"] == []
     assert pages[0]["blocks"][6]["type"] == BlockType.TEXT
     assert pages[0]["blocks"][7]["type"] == BlockType.TEXT
 
@@ -175,11 +180,45 @@ def test_signal3_shaded_containers_restore_severed_body_link_and_skip_full_bg() 
 
     middle, report = project(model, resolver_mode="hybrid", page_containers=page_containers)
     reclassified = {r["id"]: r for r in report["stage1b_roles"]["reclassified"]}
-    assert reclassified["0/3"] == {"id": "0/3", "new_type": BlockType.ASIDE_TEXT, "reason": "shaded_container"}
+    isolated = {r["id"]: r for r in report["stage1b_roles"]["isolated"]}
+    assert isolated["0/3"] == {"id": "0/3", "reason": "shaded_container"}
+    assert "0/3" not in reclassified
+    assert middle.pages[0].blocks[3].type == BlockType.TEXT
+    assert middle.pages[0].blocks[3].continues_prev is None
+    assert middle.pages[0].blocks[3].continues_from is None
     assert reclassified["1/0"] == {"id": "1/0", "new_type": BlockType.HEADER, "reason": "shaded_container"}
-    # With shaded panel 0/3 isolated as aside_text, body block 0/4 links cleanly to 0/2
-    assert middle.pages[0].blocks[4].continues_prev is True
-    assert "to inform clinical decision making at scale." in render_markdown(middle)
+    # Body shaded panel 0/3 stays preserved in text and Markdown while 0/4 bridges to 0/2 via Schema 2.0 continues_from.
+    assert middle.pages[0].blocks[4].continues_prev is None
+    assert middle.pages[0].blocks[4].continues_from == ContinuationTarget(page_idx=0, block_index=2)
+    md = render_markdown(middle)
+    assert "RESEARCH IN CONTEXT panel text." in md
+    assert "to inform clinical decision making at scale." in md
+
+
+def test_signal3_isolated_container_never_merges_into_preceding_body_text() -> None:
+    pages = [
+        [
+            _text_block(0, "Anchor paragraph one.", bbox=[0.08, 0.14, 0.48, 0.22], pitch=0.016, line_count=4),
+            _text_block(1, "Anchor paragraph two.", bbox=[0.52, 0.14, 0.92, 0.22], pitch=0.016, line_count=4),
+            _text_block(2, "Main prose ends mid-sentence to inform", bbox=[0.08, 0.70, 0.48, 0.88], pitch=0.016, line_count=4),
+            _text_block(3, "continued callout wording inside box", bbox=[0.54, 0.20, 0.92, 0.35], pitch=0.016, line_count=4),
+        ],
+        _body_page_blocks("P1"),
+        _body_page_blocks("P2"),
+    ]
+    model = ModelJson(
+        pages=deepcopy(pages),
+        page_index_map=[0, 1, 2],
+        metadata={"file_suffix": "pdf", "producer": {"name": "test", "version": "1"}},
+    )
+    middle, report = project(model, resolver_mode="hybrid", page_containers={0: [[0.52, 0.18, 0.94, 0.37]]})
+    assert [r["id"] for r in report["stage1b_roles"]["isolated"]] == ["0/3"]
+    box_blk = middle.pages[0].blocks[3]
+    assert box_blk.type == BlockType.TEXT
+    assert box_blk.continues_prev is None
+    assert box_blk.continues_from is None
+    # Verify private _stage1b_isolated metadata was stripped before strict Schema 2.0 validation.
+    assert "_stage1b_isolated" not in box_blk.model_dump(mode="python")
 
 
 def test_extract_shaded_container_rects_filters_white_black_and_fullpage() -> None:
@@ -197,3 +236,25 @@ def test_extract_shaded_container_rects_filters_white_black_and_fullpage() -> No
     rects = extract_shaded_container_rects(fake_doc, [1])
     assert list(rects) == [1]
     assert rects[1] == [[0.2, 0.2, 0.9, 0.425]]
+
+
+def test_profile_short_slice_body_pitch_fallback() -> None:
+    """Short (<3 page) slices compute body_pitch while >=3-page docs keep the 3-page quorum."""
+    from docvortex.postprocess.hybrid.roles import _profile
+
+    one_page = [{"page_idx": 0, "blocks": _body_page_blocks("P0")}]
+    assert _profile(one_page)["body_pitch"] == 0.016
+
+    two_pages_single_each = [
+        {"page_idx": 0, "blocks": [_text_block(0, "P0 body.", bbox=[0.08, 0.14, 0.48, 0.22], pitch=0.016, line_count=4)]},
+        {"page_idx": 1, "blocks": [_text_block(0, "P1 body.", bbox=[0.08, 0.14, 0.48, 0.22], pitch=0.018, line_count=4)]},
+    ]
+    assert _profile(two_pages_single_each)["body_pitch"] == 0.017
+
+    three_pages_sparse = [
+        {"page_idx": 0, "blocks": _body_page_blocks("P0")},
+        {"page_idx": 1, "blocks": _body_page_blocks("P1")},
+        {"page_idx": 2, "blocks": [_text_block(0, "Short.", bbox=[0.08, 0.14, 0.48, 0.16], pitch=0.016, line_count=1)]},
+    ]
+    assert _profile(three_pages_sparse)["body_pitch"] is None
+
