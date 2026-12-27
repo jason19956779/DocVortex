@@ -248,7 +248,7 @@ def test_style_preparation_matches_original_materialization(seed, monkeypatch):
     before = deepcopy(lines)
     actual = detection.detect_pdf_text_style_lines(lines, [])
     with monkeypatch.context() as patch:
-        patch.setattr(detection, "_prepare_plain_style_line", lambda *_args: None)
+        patch.setattr(detection, "_prepare_plain_style_line", lambda *_args, **_kwargs: None)
         expected = detection.detect_pdf_text_style_lines(lines, [])
     assert actual == expected
     assert lines == before

@@ -11,6 +11,12 @@ from docvortex.analyzers.native.pdf.models import _AxisLine, _LineItem
 from docvortex.analyzers.native.pdf.inline import detection, owned_styles
 
 
+@pytest.fixture(autouse=True)
+def _disable_default_italics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rust owned-style 快路径仅在关闭默认斜体提取时启用，此处显式锁定基线路径。"""
+    monkeypatch.setenv("DOCVORTEX_PDF_ITALIC_STYLES", "0")
+
+
 @pytest.fixture(scope="module")
 def owned_page():
     """从真实 PDF 获得独立快照，全部测试均在文档关闭后消费字符与字体证据。"""
