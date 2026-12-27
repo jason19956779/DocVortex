@@ -369,6 +369,31 @@ def test_merge_table_content_replaces_footnote_and_preserves_previous_payloads()
     assert "_cross_page" not in footnotes[0]
 
 
+def test_merge_table_content_retains_previous_footnote_when_continuation_has_none() -> None:
+    """结构已确认的续表没有脚注时保留前表脚注，避免静默丢失跨页表格说明。"""
+    from docvortex.content.table.content import _merge_table_content_with_columns
+
+    previous = _table(
+        0,
+        children=[
+            _caption("Original caption", index=0),
+            _table_body("<table><tr><th>H</th></tr><tr><td>A</td></tr></table>", index=1),
+            _footnote("All values in ms.", index=2),
+        ],
+    )
+    current = _table(
+        1,
+        children=[
+            _table_body("<table><tr><th>H</th></tr><tr><td>B</td></tr></table>", index=1),
+        ],
+    )
+    result = _merge_table_content_with_columns(previous, current, check_relationship=False)
+    assert result is not None
+    merged = result.table
+    footnotes = [child for child in merged["content"] if child["type"] == BlockType.TABLE_FOOTNOTE]
+    assert [footnote["content"] for footnote in footnotes] == ["All values in ms."]
+
+
 @pytest.mark.parametrize("table_position", [0, 1])
 @pytest.mark.parametrize("child_position", [0, 2])
 def test_bookmarked_annotations_prevent_lossy_table_merge(table_position: int, child_position: int) -> None:

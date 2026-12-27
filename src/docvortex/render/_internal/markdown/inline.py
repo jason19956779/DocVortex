@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from collections.abc import Sequence
 
-from ....content.inline import join_inline_spans
+from ....content.inline import inline_plain_text, join_inline_spans
 from ....options import LatexDelimitersConfig
 from ....schema import CodeInlineSpan, EquationInlineSpan, HyperlinkSpan, InlineSpan, TextSpan
 from .escaping import escape_conservative_markdown_text, escape_markdown_entities
@@ -25,14 +26,116 @@ def render_inline_content(content: list[InlineSpan], delimiters: LatexDelimiters
     return render_inline_spans(content, delimiters)
 
 
-def render_joined_inline_contents(contents: list[list[InlineSpan]], delimiters: LatexDelimitersConfig) -> str:
+def render_joined_inline_contents(
+    contents: list[list[InlineSpan]],
+    delimiters: LatexDelimitersConfig,
+    *,
+    attested_compounds: frozenset[tuple[str, str]] | None = None,
+) -> str:
     """按物理段落边界规则合并多段 content 后渲染 Markdown。"""
-    return render_inline_spans(join_inline_spans(contents), delimiters)
+    return render_inline_spans(join_inline_spans(contents, attested_compounds=attested_compounds), delimiters)
+
+
+def _needs_html_flanking_fallback(
+    plain_text: str,
+    prev_char: str,
+    next_char: str,
+) -> bool:
+    """Use HTML emphasis tags when CommonMark delimiter flanking would fail at punctuation boundaries."""
+    core = plain_text.strip(" \t")
+    if not core:
+        return False
+    left_flank_break = (
+        plain_text == plain_text.lstrip(" \t")
+        and unicodedata.category(core[0]).startswith("P")
+        and bool(prev_char)
+        and prev_char.isalnum()
+    )
+    right_flank_break = (
+        plain_text == plain_text.rstrip(" \t")
+        and unicodedata.category(core[-1]).startswith("P")
+        and bool(next_char)
+        and next_char.isalnum()
+    )
+    return left_flank_break or right_flank_break
+
+
+def _normalize_inline_boundary_spaces(spans: list[InlineSpan]) -> list[InlineSpan]:
+    """Collapse double spaces and spaces before punctuation strictly adjacent to inline math or superscript."""
+    cleaned = list(spans)
+    for idx, span in enumerate(cleaned):
+        if not isinstance(span, TextSpan) or span.styles:
+            continue
+        text = span.content
+        if not text:
+            continue
+        prev_is_eq = idx > 0 and isinstance(cleaned[idx - 1], EquationInlineSpan)
+        prev_is_sup = (
+            idx > 0 and isinstance(cleaned[idx - 1], TextSpan) and "superscript" in cleaned[idx - 1].styles
+        )
+        next_is_eq = idx + 1 < len(cleaned) and isinstance(cleaned[idx + 1], EquationInlineSpan)
+        updated = text
+        if next_is_eq and updated.endswith("  "):
+            updated = updated.rstrip(" ") + " "
+        if prev_is_eq and updated.startswith("  "):
+            updated = " " + updated.lstrip(" ")
+        if (prev_is_eq or prev_is_sup) and len(updated) >= 2 and updated[0] == " " and updated[1] in ".,;:!?)":
+            updated = updated[1:]
+        if updated != text:
+            cleaned[idx] = span.model_copy(update={"content": updated})
+    return cleaned
 
 
 def render_inline_spans(spans: list[InlineSpan], delimiters: LatexDelimitersConfig) -> str:
     """把行内 Span 序列化为 Markdown 与必要的安全 HTML。"""
-    return "".join(_render_inline_span(span, delimiters) for span in spans)
+    spans = _normalize_inline_boundary_spaces(spans)
+    parts: list[str] = []
+    previous_was_equation = False
+    separate_adjacent_eq = delimiters.inline.left == delimiters.inline.right
+    plain_texts = [inline_plain_text([span]) for span in spans]
+    prev_chars = [
+        plain_texts[idx - 1][-1]
+        if idx > 0 and plain_texts[idx - 1] and not isinstance(spans[idx - 1], HyperlinkSpan)
+        else ""
+        for idx in range(len(spans))
+    ]
+    next_chars = [
+        plain_texts[idx + 1][0]
+        if idx + 1 < len(plain_texts) and plain_texts[idx + 1] and not isinstance(spans[idx + 1], HyperlinkSpan)
+        else ""
+        for idx in range(len(spans))
+    ]
+    raw_force_html = [
+        isinstance(span, TextSpan)
+        and bool(span.styles)
+        and _needs_html_flanking_fallback(span.content, prev_chars[idx], next_chars[idx])
+        for idx, span in enumerate(spans)
+    ]
+    force_html = list(raw_force_html)
+    if any(raw_force_html):
+        for idx, span in enumerate(spans):
+            if not isinstance(span, TextSpan) or not span.styles or force_html[idx]:
+                continue
+            style_key = frozenset(span.styles)
+            for j in range(max(0, idx - 2), min(len(spans), idx + 3)):
+                if raw_force_html[j] and isinstance(spans[j], TextSpan) and frozenset(spans[j].styles) == style_key:
+                    force_html[idx] = True
+                    break
+    for idx, span in enumerate(spans):
+        is_equation = isinstance(span, EquationInlineSpan)
+        if is_equation and previous_was_equation and separate_adjacent_eq:
+            parts.append(" ")
+        parts.append(
+            _render_inline_span(
+                span,
+                delimiters,
+                prev_char=prev_chars[idx],
+                next_char=next_chars[idx],
+                force_html_override=force_html[idx] if isinstance(span, TextSpan) else None,
+            )
+        )
+        previous_was_equation = is_equation
+    return "".join(parts)
 
 
 def render_inline_spans_in_html_context(spans: list[InlineSpan], delimiters: LatexDelimitersConfig) -> str:
@@ -40,11 +143,22 @@ def render_inline_spans_in_html_context(spans: list[InlineSpan], delimiters: Lat
     return "".join(_render_inline_span_in_html_context(span, delimiters) for span in spans)
 
 
-def _render_inline_span(span: InlineSpan, delimiters: LatexDelimitersConfig) -> str:
+def _render_inline_span(
+    span: InlineSpan,
+    delimiters: LatexDelimitersConfig,
+    *,
+    prev_char: str = "",
+    next_char: str = "",
+    force_html_override: bool | None = None,
+) -> str:
     """渲染单个结构化行内 Span。"""
     if isinstance(span, TextSpan):
         content = _escape_plain_markdown_text(span.content)
-        return _apply_styles(content, span.content, span.styles)
+        if force_html_override is not None:
+            force_html = force_html_override
+        else:
+            force_html = bool(span.styles) and _needs_html_flanking_fallback(span.content, prev_char, next_char)
+        return _apply_styles(content, span.content, span.styles, force_html=force_html)
     if isinstance(span, CodeInlineSpan):
         return _render_inline_code(span.content)
     if isinstance(span, EquationInlineSpan):
@@ -91,7 +205,7 @@ def _escape_plain_markdown_text(content: str) -> str:
     return "".join(parts)
 
 
-def _apply_styles(content: str, plain_text: str, styles: Sequence[str]) -> str:
+def _apply_styles(content: str, plain_text: str, styles: Sequence[str], *, force_html: bool = False) -> str:
     """按样式复杂度选择 Markdown wrapper 或安全 HTML 标签。"""
     if not content or not styles:
         return content
@@ -103,7 +217,7 @@ def _apply_styles(content: str, plain_text: str, styles: Sequence[str]) -> str:
     if plain_text and not plain_text.strip() and any(style in styles for style in ("underline", "strikethrough", "emphasis")):
         return _render_visible_whitespace(plain_text, styles)
 
-    return _apply_style_wrappers(content, styles)
+    return _apply_style_wrappers(content, styles, force_html=force_html)
 
 
 def _get_visible_space_marker(styles: Sequence[str]) -> str | None:

@@ -3,6 +3,7 @@
 from ..foundation._text import (
     build_tagged_formula_content,
     clean_isolated_formula,
+    collect_attested_hyphen_compounds,
     full_to_half,
     full_to_half_exclude_marks,
     is_hyphen_at_line_end,
@@ -13,6 +14,7 @@ from ..foundation._text import (
 )
 
 __all__ = [
+    "collect_attested_hyphen_compounds",
     "is_hyphen_at_line_end",
     "resolve_text_line_boundary",
     "merge_text_line_contents",

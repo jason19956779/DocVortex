@@ -56,7 +56,11 @@ def inline_plain_text(spans: Iterable[InlineSpan]) -> str:
     return "".join(parts)
 
 
-def join_inline_spans(contents: Iterable[Iterable[InlineSpan]]) -> list[InlineSpan]:
+def join_inline_spans(
+    contents: Iterable[Iterable[InlineSpan]],
+    *,
+    attested_compounds: frozenset[tuple[str, str]] | None = None,
+) -> list[InlineSpan]:
     """按物理段落边界规则合并多组 Span，并保持结构化语义。"""
     merged: list[InlineSpan] = []
     for content in contents:
@@ -66,7 +70,7 @@ def join_inline_spans(contents: Iterable[Iterable[InlineSpan]]) -> list[InlineSp
         # 边界裁剪最多清空最后一个根节点；保留其前驱以重新合并新相邻的 Span。
         boundary_start = max(0, len(merged) - 2)
         if merged:
-            _join_inline_span_sequences(merged, current)
+            _join_inline_span_sequences(merged, current, attested_compounds=attested_compounds)
         merged.extend(current)
         merged[boundary_start:] = normalize_inline_spans(_drop_empty_text_spans(merged[boundary_start:]))
     return merged
@@ -134,7 +138,12 @@ def map_text_span_content(spans: Iterable[InlineSpan], transform: Callable[[str]
     return normalize_inline_spans(output)
 
 
-def _join_inline_span_sequences(previous: list[InlineSpan], current: list[InlineSpan]) -> None:
+def _join_inline_span_sequences(
+    previous: list[InlineSpan],
+    current: list[InlineSpan],
+    *,
+    attested_compounds: frozenset[tuple[str, str]] | None = None,
+) -> None:
     """按两组 Span 的可见边界拼接，只修改可写文本叶子，保留公式和代码。"""
     previous_visible = inline_plain_text(previous).rstrip()
     current_visible = inline_plain_text(current).lstrip()
@@ -148,7 +157,11 @@ def _join_inline_span_sequences(previous: list[InlineSpan], current: list[Inline
     if first_text is not None:
         object.__setattr__(first_text, "content", first_text.content.lstrip())
 
-    processed, separator = resolve_text_line_boundary(previous_visible, next_content=current_visible)
+    processed, separator = resolve_text_line_boundary(
+        previous_visible,
+        next_content=current_visible,
+        attested_compounds=attested_compounds,
+    )
     if last_text is not None:
         # 共享规则最多删除一个行末断词符；不能把整个可见投影写回单一叶子。
         if processed == previous_visible[:-1] and last_text.content.endswith(previous_visible[-1]):

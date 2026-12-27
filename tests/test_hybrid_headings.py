@@ -280,3 +280,28 @@ def test_ieee_three_tier_numbering_and_skip_clamp() -> None:
     assert [b["level"] for b in ieee[0]["blocks"]] == [2, 3, 2, 3, 4, 4]
     assert summary["clamped_skips"] == 1
 
+
+def test_cjk_outline_matching_and_single_roman_guard() -> None:
+    """CJK headings match PDF outlines under Unicode normalization; one Roman heading keeps A. at H2."""
+    cjk_pages = _pages(
+        [
+            _heading("研究论文标题", btype="doc_title"),
+            _heading("基于LLM的方法"),
+            _heading("实验设置"),
+            _heading("基于LLM的实验"),
+        ]
+    )
+    outline = [
+        {"title": "研究论文标题", "level": 0, "page_idx": 0},
+        {"title": "基于LLM的方法", "level": 1, "page_idx": 0},
+        {"title": "实验设置", "level": 2, "page_idx": 0},
+        {"title": "基于LLM的实验", "level": 1, "page_idx": 0},
+    ]
+    summary = apply_hybrid_heading_hierarchy(cjk_pages, pdf_outline=outline)
+    assert [b["level"] for b in cjk_pages[0]["blocks"]] == [1, 2, 3, 2]
+    assert summary["by_source"]["outline"] == 3
+
+    single_roman = _pages([_heading("I. Overview"), _heading("A. Appendix")])
+    apply_hybrid_heading_hierarchy(single_roman)
+    assert [b["level"] for b in single_roman[0]["blocks"]] == [2, 2]
+

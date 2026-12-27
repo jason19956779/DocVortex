@@ -19,7 +19,7 @@ from ...foundation._image import crop_pil_image
 from ...foundation.image_encoding import ImageArtifact, ImageFormat, encode_image
 from ...schema import BBox, PageInfo
 from ..image_pagination import ImagePaginationOptions
-from .classify import classify
+from .classify import classify, classify_pages
 from .snapshot import PDFPageSnapshot
 
 # See: pdfium.PdfDocument.METADATA_KEYS
@@ -335,6 +335,7 @@ class PDFDocument:
         self._render_session = None
         self._render_session_lock = threading.Lock()
         self._classification: Literal["ocr", "txt"] | None = None
+        self._page_classifications: list[Literal["ocr", "txt"]] | None = None
         self._snapshot_owner = object()
         self._page_snapshots: WeakValueDictionary[tuple[int, bool], PDFPageSnapshot] = WeakValueDictionary()
         self._owned_text_snapshots: WeakValueDictionary = WeakValueDictionary()
@@ -991,6 +992,25 @@ class PDFDocument:
         if self._classification is None:
             self._classification = cast(Literal["ocr", "txt"], classify(self._pdf_doc, self.bytes))
         return self._classification
+
+    def classify_pages(
+        self,
+        *,
+        document_mode: Literal["ocr", "txt"] | None = None,
+        page_indices: Sequence[int] | None = None,
+    ) -> list[Literal["ocr", "txt"]]:
+        """按页分类并在无参数时复用当前文档实例的缓存结果。"""
+        if document_mode is None and page_indices is None:
+            if self._page_classifications is None:
+                self._page_classifications = cast(
+                    list[Literal["ocr", "txt"]],
+                    classify_pages(self._pdf_doc, self.bytes, document_mode=self._classification),
+                )
+            return list(self._page_classifications)
+        return cast(
+            list[Literal["ocr", "txt"]],
+            classify_pages(self._pdf_doc, self.bytes, document_mode=document_mode, page_indices=page_indices),
+        )
 
     # ------------------------------------------------------------------ #
     #  Visualization

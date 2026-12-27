@@ -65,11 +65,19 @@ def render_planned_block(
     """按具体 Pydantic block 类型分发 Markdown 渲染。"""
     block = planned.block
     if isinstance(block, TextBlock):
-        content = render_joined_inline_contents(planned.text_contents or [block.content], delimiters)
+        content = render_joined_inline_contents(
+            planned.text_contents or [block.content],
+            delimiters,
+            attested_compounds=planned.attested_compounds or None,
+        )
         rendered = escape_standalone_marker_rule(escape_text_block_markdown_prefix(content))
         return _prepend_markdown_anchor(rendered, visible_block_anchor(block), emitted_anchors)
     if isinstance(block, RefTextBlock):
-        content = render_joined_inline_contents(planned.text_contents or [block.content], delimiters)
+        content = render_joined_inline_contents(
+            planned.text_contents or [block.content],
+            delimiters,
+            attested_compounds=planned.attested_compounds or None,
+        )
         return escape_standalone_marker_rule(content)
     if isinstance(block, (DocTitleBlock, ParagraphTitleBlock)):
         return _render_title(block, delimiters, emitted_anchors)

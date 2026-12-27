@@ -18,6 +18,7 @@ if TYPE_CHECKING:
 from .common import _bbox_overlap_ratio, _canonical_styles, _coerce_bbox, _normalize_match_fragment, _ordered_line_chars
 from .types import (
     _PDF_GEOMETRIC_TEXT_STYLES,
+    _PDF_ITALIC_OPT_IN_TARGET_BLOCK_TYPES,
     _PDF_TEXT_STYLE_TARGET_BLOCK_TYPES,
     PDF_NATURAL_TEXT_STYLE_BLOCK_TYPES,
     PDFTextEvidenceLine,
@@ -34,6 +35,7 @@ from .types import (
     _ProjectedChar,
     _RawLinkInterval,
     _StyleMatchKind,
+    pdf_italic_styles_enabled,
 )
 
 
@@ -421,6 +423,7 @@ def _filter_line_styles_for_block(
     """按目标 block 类型过滤样式区间，同时保留无样式物理行用于顺序对齐。"""
 
     output: list[PDFTextStyleLine] = []
+    italic_enabled = pdf_italic_styles_enabled()
     for line in lines:
         filtered_ranges: list[PDFTextStyleRange] = []
         for style_range in line.style_ranges:
@@ -428,9 +431,13 @@ def _filter_line_styles_for_block(
                 style
                 for style in style_range.styles
                 if block_type
-                in _PDF_TEXT_STYLE_TARGET_BLOCK_TYPES.get(
-                    style,
-                    frozenset(),
+                in (
+                    _PDF_ITALIC_OPT_IN_TARGET_BLOCK_TYPES
+                    if style == "italic" and italic_enabled
+                    else _PDF_TEXT_STYLE_TARGET_BLOCK_TYPES.get(
+                        style,
+                        frozenset(),
+                    )
                 )
             )
             if styles:

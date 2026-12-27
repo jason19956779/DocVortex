@@ -12,7 +12,15 @@ from ..geometry import calculate_overlap_area_in_bbox1_area_ratio as coverage
 from ..geometry import normalize_bbox
 
 Block = dict[str, Any]
-_FIGURE_LABEL = re.compile(r"^(?:Extended Data |Supplementary )?Fig(?:ure)?\.?\s+\d+[a-z]?(?:\s*[|:.]|\s+(?-i:[A-Z]))", re.I)
+_FIGURE_NUM = r"(?:(?:[A-Z]+|[0-9]+)[.\-\u2013])?\d+[a-z]?"
+_FIGURE_LABEL = re.compile(
+    rf"^(?:Extended Data |Supplementary )?Fig(?:ure)?\.?\s+{_FIGURE_NUM}(?:\s*[|:.]|\s+(?-i:[A-Z]))",
+    re.I,
+)
+_STRICT_ATTACH_FIGURE_LABEL = re.compile(
+    rf"^(?:Extended Data |Supplementary )?Fig(?:ure)?\.?\s+{_FIGURE_NUM}\s*[|:.]\s*\S",
+    re.I,
+)
 _MARGIN = {"header", "footer", "page_number", "page_footnote", "aside_text"}
 _VISUAL = {"image", "chart"}
 
@@ -396,6 +404,95 @@ def _attach_side_table_captions(blocks: list[Block]) -> None:
         del blocks[i]
 
 
+def _attach_uncaptioned_visual_captions(blocks: list[Block]) -> None:
+    """Attach standalone strict-labeled captions below a uniquely matching uncaptioned visual."""
+    for vis in blocks:
+        if vis.get("type") not in _VISUAL or not _unanchored(vis):
+            continue
+        children = vis.get("content")
+        vbox = normalize_bbox(vis.get("bbox"))
+        if not isinstance(children, list) or len(children) != 2 or not vbox:
+            continue
+        body_type = vis["type"] + "_body"
+        note_type = vis["type"] + "_footnote"
+        if not any(c.get("type") == body_type for c in children):
+            continue
+        note = next((c for c in children if c.get("type") == note_type), None)
+        if not note or not _unanchored(note) or note.get("continues_from"):
+            continue
+        cbox = normalize_bbox(note.get("bbox"))
+        if not cbox or not _STRICT_ATTACH_FIGURE_LABEL.match(_text(note)):
+            continue
+        if (
+            0.0 <= cbox[1] - vbox[3] <= 0.04
+            and cbox[0] >= vbox[0] - 0.025
+            and cbox[2] <= vbox[2] + 0.025
+        ):
+            note["type"] = vis["type"] + "_caption"
+
+    for i in reversed(range(len(blocks))):
+        cap = blocks[i]
+        if (
+            cap.get("type") != "text"
+            or not _caption_piece(cap)
+            or cap.get("continues_from")
+            or cap.get("continues_prev")
+            or not isinstance(cap.get("index"), int)
+        ):
+            continue
+        if not _STRICT_ATTACH_FIGURE_LABEL.match(_text(cap)):
+            continue
+        cbox = cap["bbox"]
+        eligible: list[tuple[Block, tuple[float, float, float, float]]] = []
+        for vis in blocks:
+            if vis is cap or vis.get("type") not in _VISUAL or not _unanchored(vis):
+                continue
+            children = vis.get("content")
+            if not isinstance(children, list) or len(children) != 1 or children[0].get("type") != vis["type"] + "_body":
+                continue
+            vbox = normalize_bbox(vis.get("bbox"))
+            if not vbox:
+                continue
+            if (
+                0.0 <= cbox[1] - vbox[3] <= 0.04
+                and cbox[0] >= vbox[0] - 0.025
+                and cbox[2] <= vbox[2] + 0.025
+            ):
+                eligible.append((vis, vbox))
+        if len(eligible) != 1:
+            continue
+        owner, vbox = eligible[0]
+        if any(
+            other is not cap
+            and other is not owner
+            and other.get("type") == "text"
+            and _caption_piece(other)
+            and other["bbox"][2] <= vbox[2] + 0.025
+            and _caption_continues(cap, other)
+            for other in blocks
+        ):
+            continue
+        blocked = False
+        for other in blocks:
+            if other is owner or other is cap:
+                continue
+            obox = normalize_bbox(other.get("bbox"))
+            if not obox:
+                continue
+            if (
+                min(obox[2], cbox[2]) > max(obox[0], cbox[0])
+                and obox[1] < cbox[1] - 0.002
+                and obox[3] > vbox[3] + 0.002
+            ):
+                blocked = True
+                break
+        if blocked:
+            continue
+        attached = {key: cap[key] for key in ("index", "bbox", "content")} | {"type": owner["type"] + "_caption"}
+        owner["content"].append(attached)
+        del blocks[i]
+
+
 def repair_pdf_layout(pages: list[dict[str, Any]]) -> set[int]:
     eligible = [page for page in pages if not any("_pdf_structure" in b for b in page["blocks"])]
     restore_running_heads(eligible)
@@ -407,6 +504,7 @@ def repair_pdf_layout(pages: list[dict[str, Any]]) -> set[int]:
             continue
         remove_duplicate_crops(blocks)
         repair_split_captions(page["page_idx"], blocks)
+        _attach_uncaptioned_visual_captions(blocks)
         remove_panel_label(blocks)
         if is_figure_page(blocks):
             figure_pages.add(page["page_idx"])

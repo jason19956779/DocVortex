@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import statistics
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ _NUM_HEADING_RE = re.compile(r"^(\d+(?:\.\d+)*|[A-Z](?:\.\d+)+)(?:[.)]\s+|\s+)(?
 _IEEE_SUBSUB_RE = re.compile(r"^(\d+)\)\s+(?=\S)")
 _ROMAN_HEADING_RE = re.compile(r"^(I|II|III|IV|V|VI|VII|VIII|IX|X|XI|XII)\.\s+(?=\S)")
 _ALPHA_HEADING_RE = re.compile(r"^([A-Z])\.\s+(?=\S)")
-_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+_NON_ALNUM_RE = re.compile(r"[\W_]+", re.UNICODE)
 _MAX_SECTION_NUMBER = 40
 _MIN_PREFIX_MATCH_LEN = 15
 _MIN_CAPS_LETTERS = 4
@@ -30,8 +31,8 @@ class _OutlineItem:
 
 
 def _normalize_title_key(text: str) -> str:
-    """Normalize a heading or bookmark title for deterministic matching."""
-    return " ".join(_NON_ALNUM_RE.sub(" ", text.lower()).split())
+    """Normalize a heading or bookmark title for deterministic Unicode-aware matching."""
+    return " ".join(_NON_ALNUM_RE.sub(" ", unicodedata.normalize("NFKC", text.lower())).split())
 
 
 def _strip_heading_number_prefix(text: str) -> str:
@@ -251,11 +252,12 @@ def apply_hybrid_heading_hierarchy(
             )
 
     doc_title_keys = {item["k_full"] for item in headings if item["type"] == "doc_title" and item["k_full"]}
-    has_roman_sections = any(
-        _ROMAN_HEADING_RE.match(item["text"].strip()) is not None
+    roman_section_count = sum(
+        1
         for item in headings
-        if item["type"] == "paragraph_title"
+        if item["type"] == "paragraph_title" and _ROMAN_HEADING_RE.match(item["text"].strip()) is not None
     )
+    has_roman_sections = roman_section_count >= 2
 
     cleaned_outline = _strip_concatenated_child_suffixes(_coerce_outline_items(pdf_outline))
     base_lvl = compute_outline_base_level(cleaned_outline, doc_title_keys)

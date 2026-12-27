@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Any, Literal, TypeVar
@@ -31,6 +32,8 @@ PDF_FONT_FORCE_BOLD_FLAG = 1 << 18
 PDF_BOLD_MIN_WEIGHT = 600.0
 
 PDF_BOLD_MIN_COMPARABLE_CHAR_COUNT = 2
+
+PDF_ITALIC_MIN_COMPARABLE_CHAR_COUNT = 2
 
 PDF_LINK_CHAR_OVERLAP_THRESHOLD = 0.5
 
@@ -114,10 +117,41 @@ _PDF_TEXT_STYLE_TARGET_BLOCK_TYPES: dict[PDFTextStyle, frozenset[str]] = {
     "subscript": PDF_NATURAL_TEXT_STYLE_BLOCK_TYPES,
 }
 
+_PDF_ITALIC_OPT_IN_TARGET_BLOCK_TYPES: frozenset[str] = frozenset(
+    {
+        BlockType.TEXT,
+        BlockType.REF_TEXT,
+        BlockType.LIST,
+        BlockType.PAGE_FOOTNOTE,
+        RAW_CAPTION,
+        RAW_FOOTNOTE,
+    }
+)
+
+
+def pdf_italic_styles_enabled() -> bool:
+    """Return True unless DOCVORTEX_PDF_ITALIC_STYLES explicitly disables native PDF italic detection."""
+    raw = os.environ.get("DOCVORTEX_PDF_ITALIC_STYLES")
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in {"0", "false", "no", "off"}
+
+
 _PDF_FONT_SUBSET_PREFIX_RE = re.compile(r"^[A-Z]{6}\+")
 
 _PDF_BOLD_FONT_NAME_RE = re.compile(
     r"bold|demi|black|heavy|(?:^|[-_,])(?:bd|bi)(?:mt)?$|gbi$|(?:^|[-_,])w[6-9]$",
+    re.IGNORECASE,
+)
+
+_PDF_ITALIC_FONT_NAME_RE = re.compile(
+    r"(?i:italic|oblique|slant)|(?:^|[-_,])(?i:it|ti|bi|ob)(?:(?i:mt))?$"
+    r"|(?:(?<![a-zA-Z])(?i:ital)|(?<=[a-z])Ital)(?![a-z])|(?<=[a-z])(?:TI|BI)$|^AdvP[A-Za-z]+I$"
+)
+
+_PDF_MATH_ITALIC_FONT_NAME_RE = re.compile(
+    r"(?:^|[-_])(?:cmmi|cmsy|mtmi|rmtmi|txmi|pxmi|eufm|msbm|msam|mtex|mtsyn|futm|fourier-ml|zplm|ztmm)\d*"
+    r"|math[-_]?italic|mathmi\d*$|cambriamath|stixmath",
     re.IGNORECASE,
 )
 
@@ -351,6 +385,7 @@ __all__ = [
     "PDF_FONT_FORCE_BOLD_FLAG",
     "PDF_BOLD_MIN_WEIGHT",
     "PDF_BOLD_MIN_COMPARABLE_CHAR_COUNT",
+    "PDF_ITALIC_MIN_COMPARABLE_CHAR_COUNT",
     "PDF_LINK_CHAR_OVERLAP_THRESHOLD",
     "PDFTextStyle",
     "PDFScriptStyle",
@@ -364,8 +399,12 @@ __all__ = [
     "_PDF_TEXT_DECORATION_ORDER",
     "PDF_NATURAL_TEXT_STYLE_BLOCK_TYPES",
     "_PDF_TEXT_STYLE_TARGET_BLOCK_TYPES",
+    "_PDF_ITALIC_OPT_IN_TARGET_BLOCK_TYPES",
+    "pdf_italic_styles_enabled",
     "_PDF_FONT_SUBSET_PREFIX_RE",
     "_PDF_BOLD_FONT_NAME_RE",
+    "_PDF_ITALIC_FONT_NAME_RE",
+    "_PDF_MATH_ITALIC_FONT_NAME_RE",
     "_PDF_LIST_MARKER_CHARS",
     "_PDF_GEOMETRIC_TEXT_STYLES",
     "_PDF_CONTROL_CHAR_RE",

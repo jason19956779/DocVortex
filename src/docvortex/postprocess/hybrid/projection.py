@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from copy import deepcopy
 from typing import Any
 
@@ -16,6 +16,7 @@ from .paragraphs import (
     ResolverMode,
     _same_page_isolated_bridge,
     extract_paragraph_candidates,
+    link_side_float_wraparound_paragraphs,
     resolve_paragraph_continuations,
 )
 from .refinement import apply_hybrid_refinements
@@ -33,6 +34,7 @@ def project_hybrid_middle_json(
     enable_stage1b_roles: bool | None = None,
     pdf_outline: Sequence[Mapping[str, Any]] | None = None,
     pdf_document: Any | None = None,
+    ocr_page_indices: Collection[int] | None = None,
 ) -> tuple[MiddleJson, Block]:
     """Build a MiddleJson via Hybrid layout profiling, filtered views, and optional continuation adjudication."""
     if model.metadata.file_suffix != "pdf":
@@ -116,6 +118,7 @@ def project_hybrid_middle_json(
         resolver=continuation_resolver,
         mode=resolver_mode,
     )
+    report["side_float_links"] = link_side_float_wraparound_paragraphs(pages)
     pipeline.merge_table(pages)
     pipeline.link_page_footnotes(pages)
     pipeline._sanitize_fragment_links(pages)
@@ -136,6 +139,7 @@ def project_hybrid_middle_json(
         pdf_document=pdf_document,
         local_idx_by_page_idx=local_idx_by_page_idx,
         is_full_document=model.is_full_document,
+        ocr_page_indices=ocr_page_indices,
     )
     report["refinements"] = ref_report
     if any(ref_report["counts"].values()):

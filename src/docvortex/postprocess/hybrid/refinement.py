@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import html
+import os
 import re
 import unicodedata
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from statistics import median
 from typing import Any
 
@@ -386,7 +387,10 @@ def _repair_marks(block: Block, lines: list[list[dict[str, Any]]], next_block: B
                 and len(following) == 4
                 and re.search(r"(?<![\d.])" + re.escape(number + ")" + following), "".join(source))
             ):
-                span["content"] += ")"
+                if spans[i + 1].get("styles"):
+                    spans.insert(i + 1, {"type": "text", "content": ")", "styles": []})
+                else:
+                    spans[i + 1]["content"] = ")" + spans[i + 1]["content"]
                 changes.append("closing parenthesis")
     return changes
 
@@ -427,6 +431,8 @@ def _gallery(blocks: list[Block], forms: list[Box], images: list[Box]) -> list[t
         if not b.get("bbox") or b.get("continues_prev") or b.get("continues_from") or b.get("anchor"):
             return []
         if b["bbox"][3] < grids[0][1] and b["type"] in ("doc_title", "header", "page_number"):
+            continue
+        if b["bbox"][1] >= grids[-1][3] and b["type"] in ("footer", "page_number"):
             continue
         if b["type"] == "text":
             captions.append(b)
@@ -556,6 +562,15 @@ def repair_hybrid_geometry(
                             "content": [body, {**caption, "type": "image_caption", "index": i + 1}],
                         }
                     )
+                trailing = [
+                    b
+                    for b in blocks
+                    if b.get("type") in {"footer", "page_number"}
+                    and isinstance(b.get("bbox"), (list, tuple))
+                    and len(b["bbox"]) == 4
+                    and b["bbox"][1] >= groups[-1][0][3]
+                ]
+                new_blocks.extend(trailing)
                 page["blocks"] = new_blocks
                 events.append({"page": phys_idx + 1, "kind": "figure groups", "groups": len(groups)})
                 continue
@@ -603,7 +618,7 @@ def _unique_decimal_candidate(native_ns: str, val: str, sd_bad: str) -> tuple[st
     if not _has_exact_native_pair(native_ns, val, cand):
         return None, None
     digits = sd_bad.replace(".", "")
-    placements: set[str] = {digits, f".{digits}"}
+    placements: set[str] = {digits, f".{digits}", f"0.{digits}"}
     for split_idx in range(1, len(digits)):
         placements.add(f"{digits[:split_idx]}.{digits[split_idx:]}")
     for alt in placements:
@@ -703,42 +718,50 @@ def sync_table_apostrophes(
                     native_stream = _native_table_stream(page, block["bbox"])
                 if not native_stream:
                     break
+                segments = re.split(r"(<eq>.*?</eq>|<[^>]+>)", raw_html, flags=re.IGNORECASE | re.DOTALL)
                 out_parts: list[str] = []
                 edits: list[dict[str, Any]] = []
-                cursor = 0
-                for match in _APOS_RE.finditer(raw_html):
-                    left, apos, right = match.group("left"), match.group("apos"), match.group("right")
-                    has_curly = (
-                        re.search(rf"(?<![A-Za-z]){re.escape(left)}{_CURLY_APOS}{re.escape(right)}(?![A-Za-z])", native_stream)
-                        is not None
-                    )
-                    has_ascii = (
-                        re.search(rf"(?<![A-Za-z]){re.escape(left)}'{re.escape(right)}(?![A-Za-z])", native_stream)
-                        is not None
-                    )
-                    if has_curly == has_ascii:
+                for seg_idx, segment in enumerate(segments):
+                    if seg_idx % 2 == 1 or not _APOS_RE.search(segment):
+                        out_parts.append(segment)
                         continue
-                    if has_curly and apos != _CURLY_APOS:
-                        replacement = _CURLY_APOS
-                    elif has_ascii and apos == _CURLY_APOS:
-                        replacement = _ASCII_APOS_HTML
-                    else:
-                        continue
-                    a_start, a_end = match.span("apos")
-                    out_parts.extend((raw_html[cursor:a_start], replacement))
-                    cursor = a_end
-                    before = match.group(0)
-                    rel_s, rel_e = a_start - match.start(0), a_end - match.start(0)
-                    edits.append(
-                        {
-                            "page": phys_idx + 1,
-                            "index": block.get("index"),
-                            "before": before,
-                            "after": before[:rel_s] + replacement + before[rel_e:],
-                        }
-                    )
+                    cursor = 0
+                    for match in _APOS_RE.finditer(segment):
+                        left, apos, right = match.group("left"), match.group("apos"), match.group("right")
+                        has_curly = (
+                            re.search(
+                                rf"(?<![A-Za-z]){re.escape(left)}{_CURLY_APOS}{re.escape(right)}(?![A-Za-z])",
+                                native_stream,
+                            )
+                            is not None
+                        )
+                        has_ascii = (
+                            re.search(rf"(?<![A-Za-z]){re.escape(left)}'{re.escape(right)}(?![A-Za-z])", native_stream)
+                            is not None
+                        )
+                        if has_curly == has_ascii:
+                            continue
+                        if has_curly and apos != _CURLY_APOS:
+                            replacement = _CURLY_APOS
+                        elif has_ascii and apos == _CURLY_APOS:
+                            replacement = _ASCII_APOS_HTML
+                        else:
+                            continue
+                        a_start, a_end = match.span("apos")
+                        out_parts.extend((segment[cursor:a_start], replacement))
+                        cursor = a_end
+                        before = match.group(0)
+                        rel_s, rel_e = a_start - match.start(0), a_end - match.start(0)
+                        edits.append(
+                            {
+                                "page": phys_idx + 1,
+                                "index": block.get("index"),
+                                "before": before,
+                                "after": before[:rel_s] + replacement + before[rel_e:],
+                            }
+                        )
+                    out_parts.append(segment[cursor:])
                 if edits:
-                    out_parts.append(raw_html[cursor:])
                     child["content"] = "".join(out_parts)
                     events.extend(edits)
     return events
@@ -1318,28 +1341,78 @@ def apply_hybrid_refinements(
     pdf_document: Any | None = None,
     local_idx_by_page_idx: Mapping[int, int] | None = None,
     is_full_document: bool = True,
+    parse_mode: str | None = None,
+    ocr_page_indices: Collection[int] | None = None,
 ) -> dict[str, Any]:
     """Run all deterministic Hybrid PDF refinement passes in validated RC2.3 order."""
     pages = doc.get("pages", [])
     extensions = doc.setdefault("extensions", {})
+    resolved_mode = parse_mode
+    if resolved_mode is None:
+        ext_mineru = extensions.get("mineru") if isinstance(extensions, Mapping) else None
+        if isinstance(ext_mineru, Mapping):
+            resolved_mode = ext_mineru.get("parse_mode")
+    if resolved_mode is None:
+        meta = doc.get("metadata")
+        meta_mineru = meta.get("mineru") if isinstance(meta, Mapping) else None
+        if isinstance(meta_mineru, Mapping):
+            resolved_mode = meta_mineru.get("parse_mode")
+    effective_pdf = None if str(resolved_mode or "").strip().lower() == "ocr" else pdf_document
+    ocr_pages = {int(i) for i in ocr_page_indices} if ocr_page_indices else set()
+    pdf_pages = (
+        [p for p in pages if int(p["page_idx"]) not in ocr_pages]
+        if (effective_pdf is not None and ocr_pages)
+        else pages
+    )
+    skip = {s.strip() for s in os.environ.get("DOCVORTEX_HYBRID_REFINE_SKIP", "").split(",") if s.strip()}
+
+    def _run(name: str, fn: Any) -> list[dict[str, Any]]:
+        if name in skip:
+            return []
+        return fn()
+
     events: dict[str, list[dict[str, Any]]] = {
-        "reference_recovery": recover_trailing_references(pages) if is_full_document else [],
-        "geometry_repairs": repair_hybrid_geometry(
-            pages,
-            extensions,
-            pdf_document,
-            local_idx_by_page_idx,
-            is_full_document=is_full_document,
+        "reference_recovery": _run(
+            "reference_recovery",
+            lambda: recover_trailing_references(pages) if is_full_document else [],
         ),
-        "table_decimal_repair": repair_table_decimals(pages, pdf_document, local_idx_by_page_idx),
-        "table_quote_sync": sync_table_apostrophes(pages, pdf_document, local_idx_by_page_idx),
-        "tab_whitespace_cleanup": clean_prose_tabs(pages),
-        "header_newline_cleanup": clean_header_footer_newlines(pages),
-        "false_bold_cleanup": strip_false_bold_regular_fonts(pages, pdf_document, local_idx_by_page_idx),
-        "operator_formatting": project_operator_macros(pages, pdf_document, local_idx_by_page_idx),
-        "assignment_recovery": recover_dual_index_assignments(pages, pdf_document, local_idx_by_page_idx),
-        "decimal_repair": recover_split_decimal_units(pages, pdf_document, local_idx_by_page_idx),
-        "statistical_formatting": apply_statistical_clause_formatting(pages),
+        "geometry_repairs": _run(
+            "geometry_repairs",
+            lambda: repair_hybrid_geometry(
+                pdf_pages,
+                extensions,
+                effective_pdf,
+                local_idx_by_page_idx,
+                is_full_document=is_full_document,
+            ),
+        ),
+        "table_decimal_repair": _run(
+            "table_decimal_repair",
+            lambda: repair_table_decimals(pdf_pages, effective_pdf, local_idx_by_page_idx),
+        ),
+        "table_quote_sync": _run(
+            "table_quote_sync",
+            lambda: sync_table_apostrophes(pdf_pages, effective_pdf, local_idx_by_page_idx),
+        ),
+        "tab_whitespace_cleanup": _run("tab_whitespace_cleanup", lambda: clean_prose_tabs(pages)),
+        "header_newline_cleanup": _run("header_newline_cleanup", lambda: clean_header_footer_newlines(pages)),
+        "false_bold_cleanup": _run(
+            "false_bold_cleanup",
+            lambda: strip_false_bold_regular_fonts(pdf_pages, effective_pdf, local_idx_by_page_idx),
+        ),
+        "operator_formatting": _run(
+            "operator_formatting",
+            lambda: project_operator_macros(pdf_pages, effective_pdf, local_idx_by_page_idx),
+        ),
+        "assignment_recovery": _run(
+            "assignment_recovery",
+            lambda: recover_dual_index_assignments(pdf_pages, effective_pdf, local_idx_by_page_idx),
+        ),
+        "decimal_repair": _run(
+            "decimal_repair",
+            lambda: recover_split_decimal_units(pdf_pages, effective_pdf, local_idx_by_page_idx),
+        ),
+        "statistical_formatting": _run("statistical_formatting", lambda: apply_statistical_clause_formatting(pages)),
     }
     return {
         "counts": {name: len(items) for name, items in events.items()},

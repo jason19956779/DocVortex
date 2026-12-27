@@ -218,7 +218,7 @@ def test_format_embedded_html_rewrites_relative_images_and_equations() -> None:
     formatted = format_embedded_html(html, asset_base_url="https://cdn.example/doc", delimiters=DELIMITERS)
 
     assert 'src="https://cdn.example/doc/images/a.png"' in formatted
-    assert "$x<y$" in formatted
+    assert "$x&lt;y$" in formatted
 
 
 def test_format_embedded_html_keeps_absolute_and_data_images() -> None:

@@ -23,11 +23,15 @@ from .common import (
 from .types import (
     _PDF_BOLD_FONT_NAME_RE,
     _PDF_FONT_SUBSET_PREFIX_RE,
+    _PDF_ITALIC_FONT_NAME_RE,
     _PDF_LIST_MARKER_CHARS,
+    _PDF_MATH_ITALIC_FONT_NAME_RE,
     _PDF_TEXT_DECORATION_ORDER,
     PDF_BOLD_MIN_COMPARABLE_CHAR_COUNT,
     PDF_BOLD_MIN_WEIGHT,
     PDF_FONT_FORCE_BOLD_FLAG,
+    PDF_FONT_ITALIC_FLAG,
+    PDF_ITALIC_MIN_COMPARABLE_CHAR_COUNT,
     PDF_LINK_CHAR_OVERLAP_THRESHOLD,
     STRIKETHROUGH_CENTER_TOLERANCE_HEIGHT_RATIO,
     TEXT_DECORATION_ENDPOINT_TOLERANCE_HEIGHT_RATIO,
@@ -46,6 +50,7 @@ from .types import (
     _DrawingMatch,
     _LineCandidate,
     _VisibleChar,
+    pdf_italic_styles_enabled,
 )
 
 
@@ -72,16 +77,22 @@ def _pdf_font_metadata(char: dict[str, Any]) -> tuple[str, int, float | None]:
     return font_name, font_flags, font_weight
 
 
-def _char_font_styles(char: dict[str, Any]) -> frozenset[PDFTextStyle]:
-    """只依据直接字体证据返回 PDF 字符粗体样式。"""
+def _char_font_styles(char: dict[str, Any], *, include_italic: bool | None = None) -> frozenset[PDFTextStyle]:
+    """只依据直接字体证据返回 PDF 字符粗体样式，启用选项时同时返回非数学斜体样式。"""
 
     font_name, font_flags, font_weight = _pdf_font_metadata(char)
-    return _font_styles_from_metadata(font_name, font_flags, font_weight)
+    use_italic = pdf_italic_styles_enabled() if include_italic is None else include_italic
+    return _font_styles_from_metadata(font_name, font_flags, font_weight, include_italic=use_italic)
 
 
 @lru_cache(maxsize=4096)
-def _font_styles_from_metadata(font_name: str, font_flags: int, font_weight: float | None) -> frozenset[PDFTextStyle]:
-    """仅按不可变字体值复用粗体判断，字段变化仍重新计算。"""
+def _font_styles_from_metadata(
+    font_name: str,
+    font_flags: int,
+    font_weight: float | None,
+    include_italic: bool = False,
+) -> frozenset[PDFTextStyle]:
+    """仅按不可变字体值复用粗体与可选斜体判断，字段变化仍重新计算。"""
 
     styles: set[PDFTextStyle] = set()
     if (
@@ -90,6 +101,12 @@ def _font_styles_from_metadata(font_name: str, font_flags: int, font_weight: flo
         or bool(_PDF_BOLD_FONT_NAME_RE.search(font_name))
     ):
         styles.add("bold")
+    if (
+        include_italic
+        and not _PDF_MATH_ITALIC_FONT_NAME_RE.search(font_name)
+        and (bool(font_flags & PDF_FONT_ITALIC_FLAG) or bool(_PDF_ITALIC_FONT_NAME_RE.search(font_name)))
+    ):
+        styles.add("italic")
     return frozenset(styles)
 
 
@@ -156,7 +173,40 @@ def _filter_pdf_bold_runs(
     return output
 
 
-def _prepare_plain_style_line(line, font_cache):
+def _filter_pdf_italic_runs(
+    chars: Sequence[dict[str, Any]],
+    font_styles: Sequence[frozenset[PDFTextStyle]],
+) -> list[frozenset[PDFTextStyle]]:
+    """Strip italic from single-character runs (e.g. math variables) and punctuation-only runs."""
+
+    output = list(font_styles)
+    comparable_chars = [
+        (source_index, fragment)
+        for source_index, char in enumerate(chars)
+        if (fragment := _normalize_match_fragment(char.get("char")))
+    ]
+    run_start = 0
+    while run_start < len(comparable_chars):
+        source_index, _fragment = comparable_chars[run_start]
+        if "italic" not in output[source_index]:
+            run_start += 1
+            continue
+        run_end = run_start + 1
+        while run_end < len(comparable_chars):
+            next_source_index, _next_fragment = comparable_chars[run_end]
+            if "italic" not in output[next_source_index]:
+                break
+            run_end += 1
+        run = comparable_chars[run_start:run_end]
+        run_text = "".join(fragment for _index, fragment in run)
+        if len(run_text) < PDF_ITALIC_MIN_COMPARABLE_CHAR_COUNT or not any(ch.isalnum() for ch in run_text):
+            for run_source_index, _run_fragment in run:
+                output[run_source_index] = frozenset(style for style in output[run_source_index] if style != "italic")
+        run_start = run_end
+    return output
+
+
+def _prepare_plain_style_line(line, font_cache, include_italic: bool = False):
     """普通行一次准备字符顺序和字体分类，特殊字段不提前执行转换。"""
     if type(line) is not _LineItem or type(line.chars) is not list or type(line.angle) is not int or line.angle % 360:
         return None
@@ -197,7 +247,7 @@ def _prepare_plain_style_line(line, font_cache):
         key = (font.get("name"), font.get("flags"), font.get("weight"))
         value = font_cache.get(key)
         if value is None:
-            value = _char_font_styles(char)
+            value = _char_font_styles(char, include_italic=include_italic)
             if len(font_cache) >= 4096:
                 font_cache.pop(next(iter(font_cache)))
             font_cache[key] = value
@@ -205,7 +255,7 @@ def _prepare_plain_style_line(line, font_cache):
     return chars, styles
 
 
-def _build_line_candidate(line: Any, prepared_style=None) -> _LineCandidate | None:
+def _build_line_candidate(line: Any, prepared_style=None, *, include_italic: bool = False) -> _LineCandidate | None:
     """从视觉水平 line 构造字符几何候选，旋转文字和退化行返回空。"""
 
     if int(getattr(line, "angle", 0) or 0) % 360 != 0:
@@ -237,7 +287,18 @@ def _build_line_candidate(line: Any, prepared_style=None) -> _LineCandidate | No
     body_chars = [char for char, height in zip(visible_chars, heights) if height >= 0.8 * median_height]
     if not body_chars:
         return None
-    font_styles = prepared_style[1] if prepared_style is not None else [_char_font_styles(char) for char in chars]
+    font_styles = (
+        prepared_style[1]
+        if prepared_style is not None
+        else [_char_font_styles(char, include_italic=include_italic) for char in chars]
+    )
+    filtered_styles = _filter_pdf_bold_runs(
+        chars,
+        font_styles,
+        median_height,
+    )
+    if include_italic:
+        filtered_styles = _filter_pdf_italic_runs(chars, filtered_styles)
     return _LineCandidate(
         bbox=line_bbox,
         chars=chars,
@@ -246,11 +307,7 @@ def _build_line_candidate(line: Any, prepared_style=None) -> _LineCandidate | No
         center_y=statistics.median((char.bbox[1] + char.bbox[3]) / 2 for char in body_chars),
         bottom_y=statistics.median(char.bbox[3] for char in body_chars),
         source_index=int(getattr(line, "source_index", 0) or 0),
-        font_styles=_filter_pdf_bold_runs(
-            chars,
-            font_styles,
-            median_height,
-        ),
+        font_styles=filtered_styles,
         decoration_ranges={
             "underline": [],
             "strikethrough": [],
@@ -463,6 +520,7 @@ def detect_pdf_text_style_lines(
 
     if not lines:
         return []
+    include_italic = pdf_italic_styles_enabled()
     no_horizontal_drawings = type(drawing_lines) in (list, tuple) and all(
         type(drawing) in (_AxisLine, PDFDrawingLine)
         and type(drawing.orientation) is str
@@ -470,7 +528,11 @@ def detect_pdf_text_style_lines(
         for drawing in drawing_lines
     )
     font_cache = {}
-    prepared_styles = [_prepare_plain_style_line(line, font_cache) for line in lines] if no_horizontal_drawings else None
+    prepared_styles = (
+        [_prepare_plain_style_line(line, font_cache, include_italic=include_italic) for line in lines]
+        if no_horizontal_drawings
+        else None
+    )
     if prepared_styles is not None and any(value is None for value in prepared_styles):
         # 一个特殊行的字体回调可能修改后续普通行，整次检测必须恢复原准备次序。
         prepared_styles = None
@@ -480,7 +542,7 @@ def detect_pdf_text_style_lines(
     candidates = []
     for index, line in enumerate(lines):
         prepared_style = prepared_styles[index] if prepared_styles is not None else None
-        candidate = _build_line_candidate(line, prepared_style)
+        candidate = _build_line_candidate(line, prepared_style, include_italic=include_italic)
         if candidate is not None:
             candidates.append(candidate)
     if not candidates:
@@ -672,6 +734,7 @@ __all__ = [
     "_char_font_styles",
     "_has_list_marker_separator",
     "_filter_pdf_bold_runs",
+    "_filter_pdf_italic_runs",
     "_build_line_candidate",
     "_drawing_match_for_line",
     "_merge_source_ranges",

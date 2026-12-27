@@ -15,7 +15,12 @@ from bs4.element import NavigableString, Tag
 
 from ....options import LatexDelimitersConfig
 from .assets import prefix_html_image_sources
-from .escaping import MARKDOWN_ENTITY_RE, escape_markdown_entities, escape_markdown_entity_match
+from .escaping import (
+    MARKDOWN_ENTITY_RE,
+    escape_conservative_markdown_text,
+    escape_markdown_entities,
+    escape_markdown_entity_match,
+)
 from .inline import markdown_styles_require_html, render_styled_markdown_text
 
 _INLINE_EQ_RE = re.compile(r"<eq>(?P<latex>.*?)</eq>", re.IGNORECASE | re.DOTALL)
@@ -250,8 +255,9 @@ def format_embedded_html(
     prefixed = prefix_html_image_sources(markup, asset_base_url)
 
     def _replace_inline_equation(match: re.Match[str]) -> str:
-        """把单个 HTML eq 标签替换为配置的行内公式定界符。"""
-        return f" {delimiters.inline.left}{html.unescape(match.group('latex')).strip()}{delimiters.inline.right} "
+        """把单个 HTML eq 标签替换为配置的行内公式定界符，并转义 HTML 特殊字符。"""
+        inner = f"{delimiters.inline.left}{html.unescape(match.group('latex')).strip()}{delimiters.inline.right}"
+        return f" {html.escape(inner, quote=False)} "
 
     return _INLINE_EQ_RE.sub(_replace_inline_equation, prefixed)
 
@@ -298,8 +304,11 @@ def _convert_simple_table(table: Tag, delimiters: LatexDelimitersConfig) -> str 
     for row in rendered_rows:
         row.extend([""] * (width - len(row)))
     header_index = _detect_header_index(table, header_flags)
+    if header_index > 0:
+        # Preserve original row order when an all-<th> sub-header appears mid-table.
+        return None
     header = rendered_rows[header_index]
-    body = rendered_rows[:header_index] + rendered_rows[header_index + 1 :]
+    body = rendered_rows[1:]
     return "\n".join(
         [
             _format_markdown_row(header),
@@ -421,8 +430,9 @@ def _join_cell_parts(parts: list[str]) -> str:
 
 
 def _escape_cell_text(content: str) -> str:
-    """保留普通 &，保护字面字符引用，并转义尖括号、反斜杠和管道符。"""
-    return escape_markdown_entities(content).replace("<", "&lt;").replace("\\", "\\\\").replace("|", r"\|")
+    """保留普通 &，保护字面字符引用，转义尖括号、反斜杠、管道符及保守 Markdown 语法符。"""
+    escaped = escape_markdown_entities(content).replace("<", "&lt;").replace("\\", "\\\\").replace("|", r"\|")
+    return escape_conservative_markdown_text(escaped)
 
 
 def _normalize_cell_text(content: str) -> str:

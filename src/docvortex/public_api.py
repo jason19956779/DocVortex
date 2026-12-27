@@ -148,6 +148,7 @@ PUBLIC_API: dict[str, tuple[str, ...]] = {
     "docvortex.content.text": (
         "build_tagged_formula_content",
         "clean_isolated_formula",
+        "collect_attested_hyphen_compounds",
         "full_to_half",
         "full_to_half_exclude_marks",
         "is_hyphen_at_line_end",
@@ -230,9 +231,11 @@ PUBLIC_API: dict[str, tuple[str, ...]] = {
     "docvortex.document.pdf.layout": (
         "LAYOUT_EXTENSION",
         "extract_layout_geometry",
+        "extract_shaded_container_rects",
         "attach_layout_image_rotations",
         "attach_layout_pagination",
         "attach_layout_render_options",
+        "plan_caption_split",
         "remap_layout_geometry",
         "merge_layout_extensions",
         "read_layout_geometry",

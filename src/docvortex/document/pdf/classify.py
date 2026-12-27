@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from collections.abc import Sequence
 from ctypes import byref, c_int, create_string_buffer
 from io import BytesIO
 from typing import Any
@@ -29,6 +30,10 @@ CID_FONT_USAGE_COUNT_THRESHOLD = 30
 LATIN_CJK_FONT_USAGE_RATIO_THRESHOLD = 0.01
 LATIN_CJK_FONT_USAGE_COUNT_THRESHOLD = 30
 LATIN_CJK_FONT_CJK_RATIO_THRESHOLD = 0.8
+LIGATURE_TO_UNICODE_USAGE_RATIO_THRESHOLD = 0.01
+LIGATURE_TO_UNICODE_USAGE_COUNT_THRESHOLD = 30
+_KNOWN_MULTI_CHAR_LIGATURES = frozenset({"fi", "fl", "ff", "ffi", "ffl", "ft", "st", "ct", "Th"})
+_UNDERSCORE_LIGATURE_RE = re.compile(r"^[A-Za-z](?:_[A-Za-z])+$")
 LATIN_CHARSET_MIN_LATIN_GLYPHS = 10
 LATIN_CHARSET_MIN_LATIN_RATIO = 0.5
 MAX_PAGE_ASPECT_RATIO = 10.0
@@ -175,6 +180,23 @@ def classify(pdf_doc: pdfium.PdfDocument, pdf_bytes: bytes) -> str:
                 )
                 return "ocr"
 
+            truncated_lig_usage_signal = _get_truncated_ligature_usage_signal_from_samples(
+                text_samples,
+                font_resource_signals["truncated_ligature_to_unicode"],
+                count_threshold=LIGATURE_TO_UNICODE_USAGE_COUNT_THRESHOLD,
+                usage_ratio_threshold=LIGATURE_TO_UNICODE_USAGE_RATIO_THRESHOLD,
+            )
+            if truncated_lig_usage_signal["triggered"]:
+                logger.debug(
+                    "Classify PDF as OCR due to truncated multi-char ligature ToUnicode mapping: "
+                    f"page={truncated_lig_usage_signal['page_index'] + 1}, "
+                    f"fonts={truncated_lig_usage_signal['font_names']}, "
+                    f"chars={truncated_lig_usage_signal['font_char_count']}, "
+                    f"total={truncated_lig_usage_signal['total_chars']}, "
+                    f"usage_ratio={truncated_lig_usage_signal['font_usage_ratio']:.4f}"
+                )
+                return "ocr"
+
             text_quality_signal = _get_text_quality_signal_from_samples(text_samples)
             total_chars = text_quality_signal["total_chars"]
             abnormal_ratio = text_quality_signal["abnormal_ratio"]
@@ -229,6 +251,116 @@ def classify(pdf_doc: pdfium.PdfDocument, pdf_bytes: bytes) -> str:
         return "ocr"
 
     return "txt"
+
+
+def _page_aspect_ratio(pdf_doc: pdfium.PdfDocument, page_index: int) -> float:
+    """Compute MediaBox aspect ratio without loading the page content stream."""
+    page_width, page_height = pdf_doc.get_page_size(page_index)
+    if page_width <= 0 or page_height <= 0:
+        return 0.0
+    return max(page_width / page_height, page_height / page_width)
+
+
+def classify_pages(
+    pdf_doc: pdfium.PdfDocument,
+    pdf_bytes: bytes,
+    *,
+    document_mode: str | None = None,
+    page_indices: Sequence[int] | None = None,
+) -> list[str]:
+    """Classify each requested PDF page as 'txt' or 'ocr' without breaking document-level classify()."""
+    doc_mode = document_mode if document_mode in {"txt", "ocr"} else None
+    indices: list[int] = []
+    try:
+        with pdfium_guard():
+            page_count = len(pdf_doc)
+            if page_count == 0:
+                return []
+            indices = list(range(page_count)) if page_indices is None else [int(i) for i in page_indices]
+            if not indices:
+                return []
+            if doc_mode is None:
+                doc_mode = classify(pdf_doc, pdf_bytes)
+            aspects = [_page_aspect_ratio(pdf_doc, page_index) for page_index in indices]
+            text_samples = _collect_pdfium_text_samples(pdf_doc, indices)
+
+            if doc_mode == "txt":
+                modes: list[str] = []
+                for sample, aspect in zip(text_samples, aspects, strict=True):
+                    char_count = int(sample.get("char_count", 0))
+                    err_ratio = (
+                        float(sample.get("unicode_map_error_count", 0)) / char_count if char_count >= CHARS_THRESHOLD else 0.0
+                    )
+                    is_ocr = (
+                        aspect > MAX_PAGE_ASPECT_RATIO
+                        or bool(sample.get("image_backed_ocr", False))
+                        or (
+                            len(sample.get("cleaned_text", "")) < CHARS_THRESHOLD
+                            and float(sample.get("image_coverage_ratio", 0.0)) >= HIGH_IMAGE_COVERAGE_THRESHOLD
+                        )
+                        or err_ratio >= UNICODE_MAP_ERROR_SEVERE_RATIO_THRESHOLD
+                    )
+                    modes.append("ocr" if is_ocr else "txt")
+                return modes
+
+            cand_pos = [
+                pos
+                for pos, (sample, aspect) in enumerate(zip(text_samples, aspects, strict=True))
+                if aspect <= MAX_PAGE_ASPECT_RATIO
+                and not sample.get("image_backed_ocr", False)
+                and float(sample.get("image_coverage_ratio", 0.0)) < HIGH_IMAGE_COVERAGE_THRESHOLD
+                and len(sample.get("cleaned_text", "")) >= CHARS_THRESHOLD
+                and (
+                    int(sample.get("char_count", 0)) == 0
+                    or (float(sample.get("unicode_map_error_count", 0)) / int(sample["char_count"]))
+                    < UNICODE_MAP_ERROR_RATIO_THRESHOLD
+                )
+            ]
+            if not cand_pos:
+                return ["ocr"] * len(indices)
+
+            font_signals = _get_font_resource_signals_pypdf(pdf_bytes, [indices[pos] for pos in cand_pos])
+            modes = ["ocr"] * len(indices)
+            for pos in cand_pos:
+                single = [text_samples[pos]]
+                if _get_cid_font_usage_signal_from_samples(single, font_signals["cid_without_to_unicode_usage"])["triggered"]:
+                    continue
+                if _get_latin_font_cjk_usage_signal_from_samples(
+                    single,
+                    font_signals["latin_charset_with_to_unicode"],
+                    count_threshold=LATIN_CJK_FONT_USAGE_COUNT_THRESHOLD,
+                    usage_ratio_threshold=LATIN_CJK_FONT_USAGE_RATIO_THRESHOLD,
+                    cjk_ratio_threshold=LATIN_CJK_FONT_CJK_RATIO_THRESHOLD,
+                )["triggered"]:
+                    continue
+                if _get_truncated_ligature_usage_signal_from_samples(
+                    single,
+                    font_signals["truncated_ligature_to_unicode"],
+                    count_threshold=LIGATURE_TO_UNICODE_USAGE_COUNT_THRESHOLD,
+                    usage_ratio_threshold=LIGATURE_TO_UNICODE_USAGE_RATIO_THRESHOLD,
+                )["triggered"]:
+                    continue
+                quality = _get_text_quality_signal_from_samples(single)
+                if quality["total_chars"] >= TEXT_QUALITY_MIN_CHARS and quality["abnormal_ratio"] >= TEXT_QUALITY_BAD_THRESHOLD:
+                    continue
+                u72xx = _get_u72xx_text_signal_from_samples(single)
+                if (
+                    u72xx["u72xx_count"] >= SUSPICIOUS_CJK_72XX_COUNT_THRESHOLD
+                    and u72xx["u72xx_cjk_ratio"] >= SUSPICIOUS_CJK_72XX_CJK_RATIO_THRESHOLD
+                ):
+                    continue
+                if _get_cross_script_text_signal_from_samples(single)["triggered"]:
+                    continue
+                if _get_sampled_ascii_punct_signal_from_samples(single)["triggered"]:
+                    continue
+                modes[pos] = "txt"
+            return modes
+    except (PdfiumFontError, NativeClassificationError):
+        raise
+    except Exception as exc:
+        logger.error(f"Failed to classify PDF pages: {exc}")
+        fallback_mode = doc_mode or "ocr"
+        return [fallback_mode] * len(indices)
 
 
 def get_sample_page_indices(page_count: int, max_pages: int = MAX_SAMPLE_PAGES) -> list[int]:
@@ -500,6 +632,118 @@ def _get_latin_charset_with_to_unicode_signal(font: Any) -> dict[str, Any]:
         and cjk_charset_glyph_count == 0
     )
     return signal
+
+
+def _get_truncated_ligature_to_unicode_signal(font: Any) -> dict[str, Any]:
+    """Detect fonts whose /Encoding /Differences names a multi-char ligature mapped to one ASCII letter."""
+    empty: dict[str, Any] = {"triggered": False, "truncated_ligatures": []}
+    encoding = _resolve_pdf_object(font.get("/Encoding"))
+    to_unicode = _resolve_pdf_object(font.get("/ToUnicode"))
+    if not isinstance(encoding, dict) or to_unicode is None:
+        return empty
+
+    differences = _resolve_pdf_object(encoding.get("/Differences"))
+    if not differences:
+        return empty
+
+    code_to_glyph: dict[int, str] = {}
+    current_code: int | None = None
+    for item in differences:
+        if isinstance(item, int):
+            current_code = item
+        elif current_code is not None:
+            code_to_glyph[current_code] = str(item).lstrip("/")
+            current_code += 1
+
+    lig_codes = {
+        code: glyph
+        for code, glyph in code_to_glyph.items()
+        if glyph in _KNOWN_MULTI_CHAR_LIGATURES or _UNDERSCORE_LIGATURE_RE.match(glyph)
+    }
+    if not lig_codes:
+        return empty
+
+    try:
+        tu_data = to_unicode.get_data().decode("latin1", errors="replace")
+    except (AttributeError, TypeError, ValueError):
+        return empty
+
+    code_to_uni: dict[int, str] = {}
+    for block in re.findall(r"beginbfchar(.*?)endbfchar", tu_data, re.DOTALL):
+        for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            code_to_uni[int(src, 16)] = dst
+    for block in re.findall(r"beginbfrange(.*?)endbfrange", tu_data, re.DOTALL):
+        for c1_s, c2_s, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            c1, c2 = int(c1_s, 16), int(c2_s, 16)
+            if c1 == c2:
+                code_to_uni[c1] = dst
+
+    bad: list[tuple[int, str, str]] = []
+    for code, glyph in sorted(lig_codes.items()):
+        dst = code_to_uni.get(code)
+        if dst is None:
+            continue
+        try:
+            decoded = bytes.fromhex(dst).decode("utf-16-be")
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if len(decoded) == 1 and decoded.isascii() and decoded.isalpha():
+            bad.append((code, glyph, decoded))
+
+    return {"triggered": bool(bad), "truncated_ligatures": bad}
+
+
+def _get_truncated_ligature_usage_signal_from_samples(
+    text_samples: list[dict[str, Any]],
+    font_signal: dict[str, Any],
+    count_threshold: int,
+    usage_ratio_threshold: float,
+) -> dict[str, Any]:
+    """Check whether any sampled page actively uses a font with truncated ligature ToUnicode entries."""
+    best_signal: dict[str, Any] = {
+        "triggered": False,
+        "page_index": None,
+        "font_names": [],
+        "font_char_count": 0,
+        "total_chars": 0,
+        "font_usage_ratio": 0.0,
+    }
+    if not font_signal or not font_signal.get("triggered"):
+        return best_signal
+
+    page_fonts = font_signal.get("page_fonts") or {}
+    for text_sample in text_samples:
+        page_index = text_sample.get("page_index")
+        total_chars = text_sample.get("non_generated_char_count", 0)
+        if total_chars <= 0:
+            continue
+
+        font_name_counts = text_sample.get("font_non_generated_char_counts") or {}
+        candidate_font_names = {_normalize_pdf_font_name(name) for name in page_fonts.get(page_index, set())}
+        candidate_font_names.discard("")
+
+        for font_name in sorted(candidate_font_names):
+            font_char_count = font_name_counts.get(font_name, 0)
+            font_usage_ratio = font_char_count / total_chars
+            signal = {
+                "triggered": False,
+                "page_index": page_index,
+                "font_names": [font_name] if font_char_count else [],
+                "font_char_count": font_char_count,
+                "total_chars": total_chars,
+                "font_usage_ratio": font_usage_ratio,
+            }
+            if font_char_count >= count_threshold and font_usage_ratio >= usage_ratio_threshold:
+                signal["triggered"] = True
+                return signal
+
+            if (signal["font_usage_ratio"], signal["font_char_count"]) > (
+                best_signal["font_usage_ratio"],
+                best_signal["font_char_count"],
+            ):
+                best_signal = signal
+
+    return best_signal
 
 
 def _normalize_pdf_font_name(font_name: Any) -> str:
@@ -861,9 +1105,11 @@ def _get_font_resource_analysis(
             and "/ToUnicode" not in font
         )
         latin_charset_signal = _get_latin_charset_with_to_unicode_signal(font)
+        truncated_ligature_signal = _get_truncated_ligature_to_unicode_signal(font)
         analysis = {
             "cid_without_to_unicode": cid_without_to_unicode,
             "latin_charset_with_to_unicode": latin_charset_signal["triggered"],
+            "truncated_ligature_to_unicode": truncated_ligature_signal["triggered"],
         }
         font_analysis_cache[cache_key] = analysis
     return font, analysis
@@ -1049,6 +1295,7 @@ def _get_font_resource_signals_pypdf(
     cid_page_fonts: dict[int, set[str]] = {}
     cid_page_usage: dict[int, dict[str, Any]] = {}
     latin_charset_page_fonts: dict[int, set[str]] = {}
+    truncated_ligature_page_fonts: dict[int, set[str]] = {}
     font_analysis_cache: dict[tuple[Any, ...], dict[str, bool]] = {}
 
     for page_index in page_indices:
@@ -1061,6 +1308,7 @@ def _get_font_resource_signals_pypdf(
 
         # Type1 Latin 信号仍按字体名使用 PDFium 统计；CID 用量在后续按资源对象精确计算。
         page_latin_font_resources: dict[str, dict[tuple[Any, ...], bool]] = {}
+        page_truncated_lig_resources: dict[str, dict[tuple[Any, ...], bool]] = {}
         for font_key, font_ref in fonts.items():
             font, analysis = _get_font_resource_analysis(
                 font_ref,
@@ -1076,10 +1324,14 @@ def _get_font_resource_signals_pypdf(
                 cid_page_fonts.setdefault(page_index, set()).add(font_name)
 
             page_latin_font_resources.setdefault(font_name, {})[cache_key] = analysis["latin_charset_with_to_unicode"]
+            page_truncated_lig_resources.setdefault(font_name, {})[cache_key] = analysis["truncated_ligature_to_unicode"]
 
         for font_name, resource_states in page_latin_font_resources.items():
             if len(resource_states) == 1 and set(resource_states.values()) == {True}:
                 latin_charset_page_fonts.setdefault(page_index, set()).add(font_name)
+        for font_name, resource_states in page_truncated_lig_resources.items():
+            if any(resource_states.values()):
+                truncated_ligature_page_fonts.setdefault(page_index, set()).add(font_name)
 
         if _resource_graph_has_cid_without_to_unicode(
             resources,
@@ -1105,6 +1357,10 @@ def _get_font_resource_signals_pypdf(
         "latin_charset_with_to_unicode": {
             "triggered": bool(latin_charset_page_fonts),
             "page_fonts": latin_charset_page_fonts,
+        },
+        "truncated_ligature_to_unicode": {
+            "triggered": bool(truncated_ligature_page_fonts),
+            "page_fonts": truncated_ligature_page_fonts,
         },
     }
 

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import math
+import re
+from collections.abc import Iterable
 from copy import deepcopy
+from statistics import median
 from typing import TYPE_CHECKING, Any
 
 from ...foundation._pdf_layout import LAYOUT_EXTENSION, normalize_layout_dimensions, round_layout_dimension
@@ -14,6 +18,14 @@ if TYPE_CHECKING:
     from ._document import PDFDocument
 
 _ASSET_MANIFEST_EXTENSION = "docvortex_asset_manifest"
+_MIN_SHADED_WIDTH = 0.08
+_MIN_SHADED_HEIGHT = 0.025
+_MAX_SHADED_AREA = 0.65
+
+Record = dict[str, Any]
+LABEL = re.compile(r"(?:ExtendedData|Supplementary)?Fig(?:ure)?\.?((?:[A-Z]\.)?\d+[a-z]?)[|:.]", re.IGNORECASE)
+MAX_OFFSET = 0.035
+MIN_GAP = 0.003
 
 
 def _asset_page_idx(path: str, entry: object) -> int | None:
@@ -213,12 +225,141 @@ def attach_layout_image_rotations(extension: dict, model_pages: list[list[dict]]
                 geometry_pages[page_idx]["non_crop_images"] = non_crop_images
 
 
+def _normalize_container_rect(bbox: tuple[float, float, float, float], pw: float, ph: float) -> list[float] | None:
+    """Normalize PDF-point container bbox to clamped top-left [0, 1] coordinates."""
+    if pw <= 0 or ph <= 0:
+        return None
+    bx0, by0, bx1, by1 = bbox
+    nx0 = max(0.0, min(1.0, min(bx0, bx1) / pw))
+    ny0 = max(0.0, min(1.0, min(by0, by1) / ph))
+    nx1 = max(0.0, min(1.0, max(bx0, bx1) / pw))
+    ny1 = max(0.0, min(1.0, max(by0, by1) / ph))
+    w = nx1 - nx0
+    h = ny1 - ny0
+    area = w * h
+    if w < _MIN_SHADED_WIDTH or h < _MIN_SHADED_HEIGHT or area >= _MAX_SHADED_AREA:
+        return None
+    return [round(nx0, 6), round(ny0, 6), round(nx1, 6), round(ny1, 6)]
+
+
+def extract_shaded_container_rects(pdf_doc: Any, page_indices: Iterable[int]) -> dict[int, list[list[float]]]:
+    """Extract non-white shaded container rectangles per PDF page via DocVortex PDFDocument API."""
+    containers: dict[int, list[list[float]]] = {}
+    for page_idx in page_indices:
+        pw, ph = pdf_doc.page_size(page_idx)
+        if pw <= 0 or ph <= 0:
+            continue
+        rects: list[list[float]] = []
+        for path_info in pdf_doc.get_page_path_infos(page_idx):
+            if not getattr(path_info, "fill_visible", False):
+                continue
+            rgba = getattr(path_info, "fill_rgba", None)
+            if rgba is None or len(rgba) != 4:
+                continue
+            r, g, b, a = rgba
+            # Exclude transparent, white/near-white page backgrounds, and solid dark ink shapes.
+            if a <= 0 or min(r, g, b) >= 248 or max(r, g, b) <= 120:
+                continue
+            norm = _normalize_container_rect(path_info.bbox, pw, ph)
+            if norm is not None:
+                rects.append(norm)
+        if rects:
+            containers[int(page_idx)] = rects
+    return containers
+
+
+def _valid_caption_box(box: list[float]) -> bool:
+    return len(box) == 4 and all(math.isfinite(n) and 0 <= n <= 1 for n in box) and box[0] < box[2] and box[1] < box[3]
+
+
+def _caption_rows(ink: list[Record]) -> list[list[Record]]:
+    tolerance = median(g["box"][3] - g["box"][1] for g in ink) * 0.45
+    rows: list[list[Record]] = []
+    for g in sorted(ink, key=lambda g: (g["baseline"], g["box"][0], g["id"])):
+        if not rows or g["baseline"] - rows[-1][0]["baseline"] > tolerance:
+            rows.append([])
+        rows[-1].append(g)
+    return [sorted(row, key=lambda g: (g["box"][0], g["id"])) for row in rows]
+
+
+def _caption_corridors(ink: list[Record], start: float, end: float) -> list[tuple[float, float]]:
+    """Complement of the union of all ink projections, including short and last lines."""
+    gaps: list[tuple[float, float]] = []
+    edge = start
+    for g in sorted(ink, key=lambda g: g["box"][0]):
+        x, _, right, _ = g["box"]
+        if x - edge >= MIN_GAP:
+            gaps.append((edge, x))
+        edge = max(edge, right)
+    return [(a, b) for a, b in gaps if start < a < b < end]
+
+
+def _evaluate_caption_cut(rows: list[list[Record]], cut: float, start: float) -> Record:
+    columns = [[[g for g in row if (g["box"][0] >= cut) == right] for row in rows] for right in (False, True)]
+    labels: list[str] = []
+    for col in columns:
+        text = "".join(g["char"] for g in col[0])
+        label = LABEL.match(text)
+        if not label or len(LABEL.findall(text)) != 1 or label.end() == len(text):
+            return {"reason": "missing_or_ambiguous_label"}
+        labels.append(label[1].casefold())
+    if labels[0] == labels[1]:
+        return {"reason": "same_label"}
+    for col, edge in zip(columns, (start, cut), strict=True):
+        first = col[0][0]["box"][0]
+        if abs(first - edge) > 0.025 or not any(row and abs(row[0]["box"][0] - first) < 0.006 for row in col[1:]):
+            return {"reason": "unconfirmed_line_start"}
+    return {"reason": "supported", "labels": labels, "members": [[g["id"] for row in col for g in row] for col in columns]}
+
+
+def plan_caption_split(case: Record) -> Record:
+    """Choose only a unique, ink-free corridor supported by independent label starts."""
+    ink = case["ink"]
+    left, right, caption = case["boxes"]
+    result: Record = {"cut": None, "candidates": [], "rows": []}
+    if not all(_valid_caption_box(b) for b in case["boxes"]) or not ink or case.get("incomplete"):
+        return {**result, "reason": "missing_geometry"}
+    if len({g["id"] for g in ink}) != len(ink) or any(
+        not _valid_caption_box(g["box"])
+        or not 0 <= g["baseline"] <= 1
+        or not g["char"].strip()
+        or not caption[0] <= (g["box"][0] + g["box"][2]) / 2 <= caption[2]
+        or not caption[1] <= (g["box"][1] + g["box"][3]) / 2 <= caption[3]
+        for g in ink
+    ):
+        return {**result, "reason": "invalid_ink"}
+    rows = _caption_rows(ink)
+    result["rows"] = [[min(g["box"][1] for g in row), max(g["box"][3] for g in row)] for row in rows]
+    if not (
+        0 <= right[0] - left[2] <= 0.06
+        and abs(left[3] - right[3]) <= 0.025
+        and 0 <= caption[1] - max(left[3], right[3]) <= 0.03
+        and caption[0] <= (left[0] + left[2]) / 2 < (right[0] + right[2]) / 2 <= caption[2]
+    ):
+        return {**result, "reason": "unrelated_visuals"}
+    visual = (left[2] + right[0]) / 2
+    for a, b in _caption_corridors(ink, caption[0], caption[2]):
+        mid = (a + b) / 2
+        if abs(mid - visual) > MAX_OFFSET:
+            continue
+        # Preserve a safe existing cut. Otherwise use the center of the free interval.
+        cut = visual if a + MIN_GAP / 2 <= visual <= b - MIN_GAP / 2 else mid
+        result["candidates"].append({"gap": [a, b], "cut": cut, **_evaluate_caption_cut(rows, cut, caption[0])})
+    supported = [c for c in result["candidates"] if c["reason"] == "supported"]
+    if len(supported) != 1:
+        return {**result, "reason": "ambiguous" if supported else "no_supported_gap"}
+    best = supported[0]
+    return {**result, "cut": best["cut"], "members": best["members"], "labels": best["labels"], "reason": "two_labels"}
+
+
 __all__ = [
     "LAYOUT_EXTENSION",
     "extract_layout_geometry",
+    "extract_shaded_container_rects",
     "attach_layout_image_rotations",
     "attach_layout_pagination",
     "attach_layout_render_options",
+    "plan_caption_split",
     "remap_layout_geometry",
     "merge_layout_extensions",
     "read_layout_geometry",

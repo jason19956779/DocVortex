@@ -2,7 +2,7 @@
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 
 from .language import remove_invalid_surrogates
 
@@ -26,8 +26,17 @@ _CLOSING_PUNCTUATION = frozenset(",.;:!?%")
 # 明确的复合词前缀与连接词只用于保守保留硬连字符，不承担语言识别或词典分词。
 _COMPOUND_PREFIXES = frozenset({"open", "non", "self", "cross", "anti", "pre", "post", "co", "semi", "multi", "quasi"})
 _COMPOUND_CONNECTORS = frozenset({"of", "the", "to", "and", "in", "for", "on", "by", "with"})
-_RIGHT_COMPOUND_CONNECTOR_RE = re.compile(r"^([a-z]+)-")
-_SUSPENDED_HYPHEN_NEXT_RE = re.compile(r"^(?:and|or|nor|versus|vs\.?|to)\s+[A-Za-z]+-[A-Za-z]+", re.IGNORECASE)
+_HARD_HYPHEN_CHARS = "-\u2010\u2011"
+_HARD_HYPHEN_SET = frozenset(_HARD_HYPHEN_CHARS)
+_RIGHT_COMPOUND_CONNECTOR_RE = re.compile(rf"^([a-z]+)[{re.escape(_HARD_HYPHEN_CHARS)}]")
+_SUSPENDED_HYPHEN_NEXT_RE = re.compile(
+    rf"^(?:and|or|nor|versus|vs\.?|to)\s+[A-Za-z0-9]+[{re.escape(_HARD_HYPHEN_CHARS)}][A-Za-z]+",
+    re.IGNORECASE,
+)
+_INLINE_COMPOUND_HYPHEN_RE = re.compile(
+    rf"(?<![A-Za-z])([A-Za-z]{{2,}})[{re.escape(_HARD_HYPHEN_CHARS)}]([A-Za-z]{{2,}})(?![A-Za-z])"
+)
+_NEXT_WORD_ALPHA_RE = re.compile(r"([A-Za-z]{2,})")
 # 只投影已有的行内样式标记，不把任意 HTML 或公式解析为可改写内容。
 _INLINE_STYLE_TAG_RE = re.compile(r"</?(?:sup|sub|b|strong|i|em|u|s|del|strike)\b[^>]*>", re.IGNORECASE)
 
@@ -72,15 +81,33 @@ def _url_spans_line_boundary(previous_content: str, next_content: str) -> bool:
     stripped_next = next_content.lstrip()
     if not stripped_previous or not stripped_next:
         return False
+    if stripped_previous.endswith((",", ";", ")", "]", "!", "?")):
+        return False
     candidate = f"{stripped_previous}{stripped_next}"
     boundary = len(stripped_previous)
     return any(match.start() < boundary < match.end() for match in _URL_CANDIDATE_RE.finditer(candidate))
+
+
+def collect_attested_hyphen_compounds(texts: Iterable[str]) -> frozenset[tuple[str, str]]:
+    """Collect inline hyphenated compounds (plus simple singular forms) to preserve wrapped hard hyphens."""
+    pairs: set[tuple[str, str]] = set()
+    for text in texts:
+        if not text or not any(ch in text for ch in _HARD_HYPHEN_CHARS):
+            continue
+        for match in _INLINE_COMPOUND_HYPHEN_RE.finditer(text):
+            left = match.group(1).lower()
+            right = match.group(2).lower()
+            pairs.add((left, right))
+            if right.endswith("s") and len(right) >= 5:
+                pairs.add((left, right[:-1]))
+    return frozenset(pairs)
 
 
 def resolve_text_line_boundary(
     previous_content: str,
     *,
     next_content: str,
+    attested_compounds: frozenset[tuple[str, str]] | None = None,
 ) -> tuple[str, str]:
     """返回处理后的上一行内容和本次物理行边界分隔符。
 
@@ -100,27 +127,38 @@ def resolve_text_line_boundary(
         return processed_content, ""
     if is_hyphen_at_line_end(processed_content):
         previous_word = re.search(r"([A-Za-z]+)[-\u00ad\u2010\u2011\u2043]$", processed_content)
+        ends_with_hard_hyphen = processed_content[-1] in _HARD_HYPHEN_SET
         if (
             previous_word is not None
             and len(previous_word[1]) >= 2
-            and processed_content.endswith("-")
+            and ends_with_hard_hyphen
             and _SUSPENDED_HYPHEN_NEXT_RE.match(stripped_next) is not None
         ):
             return processed_content, " "
         # GLGE-difficult 等缩写复合词的连接符有语义，不能当作普通断词符删除。
         acronym = previous_word is not None and len(previous_word[1]) > 1 and previous_word[1].isupper()
         right_connector = _RIGHT_COMPOUND_CONNECTOR_RE.match(stripped_next)
+        attested_compound = False
+        if attested_compounds and previous_word is not None and ends_with_hard_hyphen:
+            next_word = _NEXT_WORD_ALPHA_RE.match(stripped_next)
+            if next_word is not None:
+                left_l = previous_word[1].lower()
+                right_l = next_word.group(1).lower()
+                attested_compound = (left_l, right_l) in attested_compounds or (
+                    right_l.endswith("s") and len(right_l) >= 5 and (left_l, right_l[:-1]) in attested_compounds
+                )
         hard_compound = (
             previous_word is not None
-            and processed_content.endswith("-")
+            and ends_with_hard_hyphen
             and (
                 previous_word[1].lower() in _COMPOUND_PREFIXES
                 or (
                     previous_word[1].lower() in _COMPOUND_CONNECTORS
                     and previous_word.start() > 0
-                    and processed_content[previous_word.start() - 1] == "-"
+                    and processed_content[previous_word.start() - 1] in _HARD_HYPHEN_SET
                 )
                 or (right_connector is not None and right_connector[1] in _COMPOUND_CONNECTORS)
+                or attested_compound
             )
         )
         if has_repeated_split_word(processed_content, stripped_next) or (
@@ -129,6 +167,17 @@ def resolve_text_line_boundary(
             return processed_content[:-1], ""
         return processed_content, ""
     if re.search(r"\d[-–]$", processed_content) and stripped_next[0].isdigit():
+        return processed_content, ""
+    if re.search(rf"\d[{re.escape(_HARD_HYPHEN_CHARS)}]$", processed_content) and stripped_next[0].isalpha():
+        if _SUSPENDED_HYPHEN_NEXT_RE.match(stripped_next) is not None:
+            return processed_content, " "
+        return processed_content, ""
+    if (
+        len(processed_content) >= 2
+        and processed_content[-1] == "\u2014"
+        and not processed_content[-2].isspace()
+        and (stripped_next[0].isalnum() or unicodedata.category(stripped_next[0]) in {"Ps", "Pi"})
+    ):
         return processed_content, ""
     previous_char = _boundary_character(processed_content, from_end=True)
     next_char = _boundary_character(stripped_next, from_end=False)
@@ -157,6 +206,8 @@ def _is_unspaced_character(char: str) -> bool:
 
 def merge_text_line_contents(
     line_contents: Sequence[str],
+    *,
+    attested_compounds: frozenset[tuple[str, str]] | None = None,
 ) -> str:
     """按累计文本上下文折叠物理行，支持跨越三行以上的 URL 连续拼接。"""
 
@@ -168,6 +219,7 @@ def merge_text_line_contents(
         merged_content, separator = resolve_text_line_boundary(
             merged_content,
             next_content=current_line,
+            attested_compounds=attested_compounds,
         )
         merged_content = f"{merged_content}{separator}{current_line}"
     return merged_content.strip()

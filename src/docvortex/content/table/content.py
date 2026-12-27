@@ -324,21 +324,22 @@ def _perform_table_content_merge(
     if not isinstance(previous_content, list):
         return None
 
-    previous_table_block["content"] = [
-        block for block in previous_content if not isinstance(block, dict) or block.get("type") != BlockType.TABLE_FOOTNOTE
-    ]
     current_footnotes = [
         block for block in _table_children(current_table_block) if block.get("type") == BlockType.TABLE_FOOTNOTE
     ]
-    footnote_base_index = _build_post_body_child_index(previous_table_block, 0)
-    for footnote_offset, table_footnote in enumerate(current_footnotes, start=1):
-        temp_table_footnote = deepcopy(table_footnote)
-        temp_table_footnote.pop("_cross_page", None)
-        if footnote_base_index is None:
-            temp_table_footnote["index"] = 0
-        else:
-            temp_table_footnote["index"] = footnote_base_index + footnote_offset
-        previous_table_block["content"].append(temp_table_footnote)
+    if current_footnotes:
+        previous_table_block["content"] = [
+            block for block in previous_content if not isinstance(block, dict) or block.get("type") != BlockType.TABLE_FOOTNOTE
+        ]
+        footnote_base_index = _build_post_body_child_index(previous_table_block, 0)
+        for footnote_offset, table_footnote in enumerate(current_footnotes, start=1):
+            temp_table_footnote = deepcopy(table_footnote)
+            temp_table_footnote.pop("_cross_page", None)
+            if footnote_base_index is None:
+                temp_table_footnote["index"] = 0
+            else:
+                temp_table_footnote["index"] = footnote_base_index + footnote_offset
+            previous_table_block["content"].append(temp_table_footnote)
 
     previous_state.dirty = True
     return current_mapping if _serialize_table_state_html(previous_state) else None

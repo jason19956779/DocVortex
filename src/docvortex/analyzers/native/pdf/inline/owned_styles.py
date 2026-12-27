@@ -6,6 +6,7 @@ from functools import lru_cache
 from ....._compute_backend import get_native
 from ..models import _AxisLine, _LineItem
 from . import detection as reference
+from .types import pdf_italic_styles_enabled
 
 
 @lru_cache(maxsize=4096)
@@ -37,6 +38,8 @@ def _plain_box(box):
 
 def detect_owned_style_lines(owner, lines, drawings, identities):
     """仅传行框、成员索引和绘图线，最终才构造公开样式行；能力不适用返回 None。"""
+    if pdf_italic_styles_enabled():
+        return None
     native = get_native()
     if type(owner) is not native.NativeTextSnapshot or identities is None:
         return None

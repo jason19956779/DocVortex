@@ -28,6 +28,15 @@ _MAX_CMAP_BYTES = 1024 * 1024
 _MAX_TYPE1_BYTES = 2 * 1024 * 1024
 # 这些 PostScript 字形名不在 AGL，单一字形的含义不依赖字体族。
 _UNAMBIGUOUS_GLYPH_ALIASES = {"prime": "′", "parenleftbig": "(", "parenrightbig": ")"}
+_UNAMBIGUOUS_LIGATURE_ALIASES = {
+    "f_f": "\ufb00",
+    "f_i": "\ufb01",
+    "f_l": "\ufb02",
+    "f_f_i": "\ufb03",
+    "f_f_l": "\ufb04",
+    "f_t": "\ufb05",
+    "s_t": "\ufb06",
+}
 _ResourcePath = tuple[tuple[str, str], ...]
 
 
@@ -140,7 +149,7 @@ def _utf16_cmap(mapping: dict[int, bytes], codespaces: list[tuple[int, int]]) ->
     ]
     lines.extend(f"<{lo:02x}><{hi:02x}>".encode() for lo, hi in codespaces)
     lines.append(b"endcodespacerange")
-    entries = list(sorted(mapping.items()))
+    entries = sorted(mapping.items())
     for offset in range(0, len(entries), 100):
         batch = entries[offset : offset + 100]
         lines.append(f"{len(batch)} beginbfchar".encode())
@@ -188,15 +197,21 @@ def _type1_glyph_names(descriptor: Any) -> set[str]:
 def _embedded_glyph_names(font: Any, names: dict[int, str]) -> dict[int, tuple[int, int]]:
     """无 ToUnicode 时按标准 AGL 单字符语义及真实字模验证显式 Differences。"""
     descriptor = font.get("/FontDescriptor")
-    descriptor = descriptor.get_object() if descriptor is not None else {}
-    if font.get("/Subtype") != "/Type1" or not int(descriptor.get("/Flags", 0)) & 4:
+    descriptor = descriptor.get_object() if hasattr(descriptor, "get_object") else (descriptor or {})
+    if font.get("/Subtype") != "/Type1":
         return {}
+    is_symbolic = bool(int(descriptor.get("/Flags", 0)) & 4)
     from fontTools.agl import toUnicode
 
     proposed = {}
     for code, glyph in names.items():
+        if glyph in _UNAMBIGUOUS_LIGATURE_ALIASES:
+            value = _UNAMBIGUOUS_LIGATURE_ALIASES[glyph]
+            if code != ord(value):
+                proposed[code] = (code, ord(value))
+            continue
         # AGL 会静默跳过复合名称里的未知成分；这里要求能解释整个单字形名。
-        if "_" in glyph.split(".", 1)[0]:
+        if not is_symbolic or "_" in glyph.split(".", 1)[0]:
             continue
         value = _UNAMBIGUOUS_GLYPH_ALIASES.get(glyph) or toUnicode(glyph)
         if (
@@ -310,6 +325,7 @@ def recover_page_unicode(
         if not repairs:
             return {}
         with pdfium_guard(), PdfWriter() as writer:
+            target_originals = {raw.FPDFText_GetUnicode(textpage.raw, i) for i in indices}
             # 仅克隆目标页；避免批注复制其它页，保持 reader 和用于正确渲染的文档不变。
             source_page = copy(reader_page)
             source_page.pop("/Annots", None)
@@ -326,6 +342,8 @@ def recover_page_unicode(
                 repair = repairs[path]
                 mapping = repair.mapping.copy()
                 for code, repair_slot in repair.slots.items():
+                    if repair_slot[0] not in target_originals:
+                        continue
                     # 临时编码只用来核实当前字形命中的资源和原码，标记永不进入正式输出。
                     marker = 0xE000 + len(markers)
                     if marker > 0xF8FF:

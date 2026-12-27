@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass
 from statistics import median
 from typing import Any, Literal
 
+from ...foundation._text import is_hyphen_at_line_end
+from ...geometry import normalize_bbox
 from ...schema import BlockType
 from ..paragraphs import (
     LINE_STOP_FLAG,
@@ -26,7 +28,7 @@ from ..paragraphs import (
     _normalized_text_content,
     _virtual_single_line_bbox,
 )
-from .views import SKIP
+from .views import SKIP, VISUALS
 
 Block = dict[str, Any]
 Pages = list[Block]
@@ -876,6 +878,120 @@ def resolve_paragraph_continuations(
     }
 
 
+def _is_beside_visual(box: tuple[float, float, float, float], visual_boxes: list[tuple[float, float, float, float]]) -> bool:
+    """Return True if a text block overlaps vertically with a horizontally disjoint visual within gutter tolerance."""
+    for vbox in visual_boxes:
+        if min(box[3], vbox[3]) - max(box[1], vbox[1]) > 0.0:
+            gap = max(box[0] - vbox[2], vbox[0] - box[2])
+            if 0.0 <= gap <= 0.12:
+                return True
+    return False
+
+
+def link_side_float_wraparound_paragraphs(pages: Pages) -> list[str]:
+    """Bridge same-page prose split across side-floated visuals when outer margin and syntax confirm continuation."""
+    linked: list[str] = []
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        page_idx = page.get("page_idx")
+        blocks = page.get("blocks")
+        if type(page_idx) is not int or not isinstance(blocks, list):
+            continue
+        if any(isinstance(b, dict) and "_pdf_structure" in b for b in blocks):
+            continue
+        visual_boxes = [
+            vbox
+            for b in blocks
+            if isinstance(b, dict) and b.get("type") in VISUALS and (vbox := normalize_bbox(b.get("bbox"))) is not None
+        ]
+        if not visual_boxes:
+            continue
+
+        for cur_pos, cur_block in enumerate(blocks):
+            if not isinstance(cur_block, dict) or cur_block.get("type") != BlockType.TEXT:
+                continue
+            cur_idx = cur_block.get("index")
+            if (
+                type(cur_idx) is not int
+                or cur_block.get("continues_prev")
+                or cur_block.get("continues_from") is not None
+                or cur_block.get("anchor")
+                or cur_block.get("_stage1b_isolated")
+                or cur_block.get("_caption_fragment")
+                or cur_block.get("_paragraph_boundary")
+                or cur_block.get("_reference_start") is not None
+                or _starts_bold(cur_block)
+            ):
+                continue
+            cur_box = normalize_bbox(cur_block.get("bbox"))
+            if cur_box is None:
+                continue
+            cur_text = _normalized_text_content(cur_block)
+            if not cur_text or _starts_list_or_heading_item(cur_text):
+                continue
+
+            prev_pos: int | None = None
+            intervening: list[Block] = []
+            valid_gap = True
+            for scan in range(cur_pos - 1, -1, -1):
+                candidate = blocks[scan]
+                if not isinstance(candidate, dict):
+                    valid_gap = False
+                    break
+                ctype = candidate.get("type")
+                if ctype == BlockType.TEXT and not candidate.get("_stage1b_isolated"):
+                    prev_pos = scan
+                    break
+                if ctype in SKIP or (ctype == BlockType.TEXT and candidate.get("_stage1b_isolated")):
+                    intervening.append(candidate)
+                else:
+                    valid_gap = False
+                    break
+            if not valid_gap or prev_pos is None:
+                continue
+
+            prev_block = blocks[prev_pos]
+            prev_idx = prev_block.get("index")
+            if (
+                type(prev_idx) is not int
+                or prev_block.get("_caption_fragment")
+                or prev_block.get("_stage1b_isolated")
+            ):
+                continue
+            prev_box = normalize_bbox(prev_block.get("bbox"))
+            if prev_box is None:
+                continue
+            prev_text = _normalized_text_content(prev_block)
+            if not prev_text or prev_text.endswith(SENTENCE_END_FLAGS) or prev_text.endswith((":", "：")):
+                continue
+
+            has_intervening_visual = any(b.get("type") in VISUALS for b in intervening)
+            if not (
+                has_intervening_visual
+                or _is_beside_visual(prev_box, visual_boxes)
+                or _is_beside_visual(cur_box, visual_boxes)
+            ):
+                continue
+            if not (-0.025 <= cur_box[1] - prev_box[3] <= 0.06):
+                continue
+            shared_margin = abs(cur_box[0] - prev_box[0]) <= 0.03 or abs(cur_box[2] - prev_box[2]) <= 0.03
+            horiz_overlap = min(cur_box[2], prev_box[2]) - max(cur_box[0], prev_box[0])
+            if not shared_margin or horiz_overlap < 0.10:
+                continue
+            if not (is_hyphen_at_line_end(prev_text) or cur_text[:1].islower()):
+                continue
+
+            cur_key = f"{page_idx}/{cur_idx}"
+            prev_key = f"{page_idx}/{prev_idx}"
+            if not intervening and _renderer_predecessor(pages, cur_key) == prev_key:
+                cur_block["continues_prev"] = True
+            else:
+                cur_block["continues_from"] = {"page_idx": page_idx, "block_index": prev_idx}
+            linked.append(cur_key)
+    return linked
+
+
 __all__ = [
     "BoundaryKind",
     "ContinuationDecision",
@@ -884,5 +1000,6 @@ __all__ = [
     "ResolverMode",
     "_same_page_isolated_bridge",
     "extract_paragraph_candidates",
+    "link_side_float_wraparound_paragraphs",
     "resolve_paragraph_continuations",
 ]
